@@ -1,0 +1,908 @@
+//! Incremental watermarked ingester for T3 Code's local `t3-events.ndjson` bridge.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::UNIX_EPOCH;
+
+use jiff::Timestamp;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::Value;
+
+use crate::db::{
+    finalize_session, parse_ts_ms, upsert_session, FileMeta, SessionData, ToolRow, TurnRow,
+};
+
+pub fn default_events_path(home: &Path) -> PathBuf {
+    home.join(".local/share/traka/t3-events.ndjson")
+}
+
+pub fn normalize_harness(driver: &str) -> String {
+    match driver.trim() {
+        "claudeAgent" | "claude" => "claude".into(),
+        "antigravity" | "agy" => "agy".into(),
+        "codex" => "codex".into(),
+        "grok" => "grok".into(),
+        "opencode" => "opencode".into(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn normalize_quota_provider(driver: &str) -> String {
+    match driver.trim() {
+        "claudeAgent" | "claude" => "claude".into(),
+        "antigravity" | "agy" => "antigravity".into(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn normalize_window_label(provider: &str, id: Option<&str>, label: Option<&str>) -> Option<String> {
+    let raw_id = id.map(str::trim).unwrap_or("");
+    let raw_lbl = label.map(str::trim).unwrap_or("");
+    let combined = format!("{raw_id} {raw_lbl}").to_ascii_lowercase();
+    if provider == "claude" {
+        if raw_id == "five_hour" {
+            return Some("5h".into());
+        }
+        if raw_id == "seven_day" {
+            return Some("7d".into());
+        }
+        if raw_id.starts_with("seven_day_") && !raw_lbl.is_empty() {
+            let scope = raw_lbl
+                .strip_prefix("Weekly · ")
+                .or_else(|| raw_lbl.strip_prefix("Weekly·"))
+                .unwrap_or(raw_lbl)
+                .trim();
+            if !scope.is_empty() {
+                return Some(format!("{scope} 7d"));
+            }
+        }
+    } else if provider == "codex" {
+        if combined.contains("5h") || combined.contains("five_hour") || combined.contains("5-hour") || combined.contains("session") {
+            return Some("5h".into());
+        }
+        if combined.contains("7d") || combined.contains("weekly") {
+            return Some("7d".into());
+        }
+    } else if provider == "antigravity" {
+        let is_5h = combined.contains("5h") || combined.contains("5-hour");
+        let is_7d = combined.contains("7d") || combined.contains("weekly");
+        if combined.contains("3p") || combined.contains("claude") || combined.contains("gpt") {
+            if is_5h {
+                return Some("Claude+GPT 5h".into());
+            }
+            if is_7d {
+                return Some("Claude+GPT 7d".into());
+            }
+        } else if combined.contains("gemini") {
+            if is_5h {
+                return Some("Gemini 5h".into());
+            }
+            if is_7d {
+                return Some("Gemini 7d".into());
+            }
+        }
+    }
+    if !raw_lbl.is_empty() {
+        Some(raw_lbl.to_owned())
+    } else if !raw_id.is_empty() {
+        Some(raw_id.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Harnesses whose native transcripts traka already parses directly into `sessions`/`turns`.
+fn has_native_session_parser(harness: &str) -> bool {
+    matches!(harness, "claude" | "codex" | "agy")
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct T3IngestStats {
+    pub events: usize,
+    pub quota: usize,
+    pub sessions: usize,
+}
+
+const ROTATE_BYTES: u64 = 50 * 1024 * 1024;
+const ZSTD: &str = "/opt/homebrew/bin/zstd";
+type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
+
+pub fn ingest(conn: &mut Connection, home: &Path, full: bool) -> Result<T3IngestStats, String> {
+    let path = default_events_path(home);
+    let rotate = conn.path().map(Path::new) == Some(crate::db::default_db_path(home).as_path());
+    ingest_path(conn, &path, full, rotate.then_some(ROTATE_BYTES)).map_err(|e| e.to_string())
+}
+
+fn watermark(tx: &Connection, path: &Path) -> rusqlite::Result<Option<(String, i64, u64)>> {
+    tx.query_row("SELECT session_id, mtime_ms, size_bytes FROM files WHERE path=?1",
+        [path.to_string_lossy()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
+}
+
+fn identity(meta: &fs::Metadata) -> String {
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+
+// Keys are raw, private archive paths. A .zst and its raw input may coexist after a crash.
+fn chunks(dir: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
+    let mut chunks = BTreeMap::new();
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(chunks),
+        other => other?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let raw = name.strip_suffix(".zst").unwrap_or(name);
+        let Some(id) = raw.strip_prefix("t3-events-").and_then(|s| s.strip_suffix(".ndjson"))
+            .and_then(|s| s.split_once('-')).and_then(|(_, s)| s.split_once('_')) else { continue };
+        if !entry.file_type()?.is_file() || id.0.parse::<u64>().is_err() || id.1.parse::<u64>().is_err() {
+            continue;
+        }
+        chunks.insert(dir.join(raw), format!("{}:{}", id.0, id.1));
+    }
+    Ok(chunks)
+}
+
+fn ingest_path(conn: &mut Connection, live: &Path, full: bool, limit: Option<u64>) -> ResultBox<T3IngestStats> {
+    let parent = live.parent().ok_or("missing T3 log directory")?;
+    let lock = match File::open(parent) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T3IngestStats::default()),
+        other => other?,
+    };
+    // sync, sync --full and the OTLP collector share the filesystem handoff.
+    lock.lock()?;
+    let dir = parent.join("archive");
+    let mut stats = T3IngestStats::default();
+    for pass in 0..2 {
+        let chunks = chunks(&dir)?;
+        if chunks.is_empty() && !live.try_exists()? { break; }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if full && pass == 0 {
+            tx.execute("DELETE FROM t3_events", [])?;
+            tx.execute("DELETE FROM live_events WHERE event='t3-tool'", [])?;
+            tx.execute("DELETE FROM files WHERE harness='t3'", [])?;
+        } else if pass == 0 && live.ends_with(".local/share/traka/t3-events.ndjson") {
+            // A same-volume directory rename preserves file identities and offsets, but changes watermark keys.
+            let legacy = parent.with_file_name("harness-trace");
+            let mut adopt = tx.prepare_cached("UPDATE OR IGNORE files SET path=?1 WHERE path=?2 AND harness='t3'")?;
+            for path in std::iter::once(live).chain(chunks.keys().map(PathBuf::as_path)) {
+                let old = legacy.join(path.strip_prefix(parent)?);
+                adopt.execute(params![path.to_string_lossy(), old.to_string_lossy()])?;
+            }
+        }
+        for (raw, id) in &chunks {
+            // Adopt the committed live offset after rename, including on another or rebuilt DB.
+            tx.execute("UPDATE files SET path=?1 WHERE path=?2 AND session_id=?3
+                AND NOT EXISTS (SELECT 1 FROM files WHERE path=?1)",
+                params![raw.to_string_lossy(), live.to_string_lossy(), id])?;
+            if raw.try_exists()? {
+                index_raw(&tx, raw, &mut stats)?;
+            } else {
+                index_compressed(&tx, raw, id, &mut stats)?;
+            }
+        }
+        let active = index_raw(&tx, live, &mut stats)?;
+        tx.commit()?;
+
+        let Some(limit) = limit else { break };
+        for raw in chunks.keys() {
+            if raw.try_exists()? {
+                seal(conn, raw)?;
+            }
+        }
+        let Some((id, offset)) = active else { break };
+        if pass > 0 || offset <= limit { break; }
+        let meta = fs::metadata(live)?;
+        if meta.len() != offset || identity(&meta) != id { break; }
+        fs::create_dir_all(&dir)?;
+        let raw = dir.join(format!("t3-events-{}-{}.ndjson", Timestamp::now().as_nanosecond(), id.replace(':', "_")));
+        if raw.try_exists()? || raw.with_extension("ndjson.zst").try_exists()? {
+            return Err("T3 archive name already exists".into());
+        }
+        fs::rename(live, &raw)?;
+        File::open(&dir)?.sync_all()?;
+        // appendFile may already have created the replacement.
+        OpenOptions::new().append(true).create(true).mode(0o600).open(live)?;
+        lock.sync_all()?;
+    }
+    Ok(stats)
+}
+
+fn index_raw(tx: &Transaction, path: &Path, stats: &mut T3IngestStats) -> ResultBox<Option<(String, u64)>> {
+    let mut file = match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let meta = file.metadata()?;
+    let id = identity(&meta);
+    let mark = watermark(tx, path)?;
+    let start = mark.filter(|(prev, _, offset)| prev == &id && *offset <= meta.len()).map(|m| m.2);
+    if start == Some(meta.len()) { return Ok(Some((id, meta.len()))); }
+    let start = start.unwrap_or(0);
+    file.seek(SeekFrom::Start(start))?;
+    let mtime = meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as i64;
+    let end = index_reader(tx, path, &id, mtime, BufReader::new(file), start, stats)?;
+    Ok(Some((id, end)))
+}
+
+fn index_compressed(tx: &Transaction, raw: &Path, id: &str, stats: &mut T3IngestStats) -> ResultBox<()> {
+    let mark = watermark(tx, raw)?;
+    if mark.as_ref().is_some_and(|m| m.1 == -1) { return Ok(()); }
+    let offset = mark.map_or(0, |m| m.2);
+    let mut child = Command::new(ZSTD).args(["-qdc"]).arg(raw.with_extension("ndjson.zst"))
+        .stdout(Stdio::piped()).spawn()?;
+    let mut stream = child.stdout.take().ok_or("missing zstd output")?;
+    let indexed = (|| -> ResultBox<()> {
+        if io::copy(&mut (&mut stream).take(offset), &mut io::sink())? != offset {
+            return Err("archived T3 log shorter than its watermark".into());
+        }
+        index_reader(tx, raw, id, -1, BufReader::new(&mut stream), offset, stats)?;
+        Ok(())
+    })();
+    drop(stream);
+    let status = child.wait()?;
+    indexed?;
+    if !status.success() { return Err("T3 archive decompression failed".into()); }
+    Ok(())
+}
+
+fn seal(conn: &Connection, raw: &Path) -> ResultBox<()> {
+    // Only pre-rename appendFile handles can still write to this retired inode.
+    if crate::compress::is_open(raw)? { return Ok(()); }
+    let meta = fs::metadata(raw)?;
+    if !watermark(conn, raw)?.is_some_and(|(id, _, n)| id == identity(&meta) && n == meta.len()) {
+        return Ok(());
+    }
+    let tmp = raw.with_extension("zst.tmp");
+    let output = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    let status = Command::new(ZSTD).args(["-qc", "--check"]).arg(raw).stdout(output.try_clone()?).status()?;
+    if !status.success() || !Command::new(ZSTD).arg("-qt").arg(&tmp).status()?.success() {
+        return Err("T3 archive verification failed; raw chunk retained".into());
+    }
+    output.sync_all()?;
+    fs::rename(tmp, raw.with_extension("ndjson.zst"))?;
+    let dir = File::open(raw.parent().ok_or("missing archive directory")?)?;
+    dir.sync_all()?;
+    conn.execute("UPDATE files SET mtime_ms=-1 WHERE path=?1", [raw.to_string_lossy()])?;
+    fs::remove_file(raw)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+fn index_reader(tx: &Transaction, path: &Path, id: &str, mtime_ms: i64,
+    mut reader: impl BufRead, mut offset: u64, stats: &mut T3IngestStats) -> ResultBox<u64> {
+    let indexed_at = Timestamp::now().as_millisecond();
+    let mut touched_sessions: BTreeSet<(String, String)> = BTreeSet::new();
+
+    {
+        let mut insert_event = tx
+            .prepare_cached(
+                "INSERT INTO t3_events (
+                    ts_ms, event, harness, session_id, turn_id, item_id, status, model,
+                    duration_ms, input_tok, cache_read_tok, output_tok, payload_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut insert_quota = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO quota_samples (ts_ms, provider, window_label, pct_left)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut insert_live = tx
+            .prepare_cached(
+                "INSERT INTO live_events (ts_ms, harness, session_id, event, tool_name, duration_ms, wait_ms, is_error)
+                 VALUES (?1, ?2, ?3, 't3-tool', ?4, ?5, NULL, ?6)",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 { break; }
+            if !line.ends_with(b"\n") {
+                if mtime_ms == -1 { return Err("incomplete line in sealed T3 archive".into()); }
+                break;
+            }
+            let v: Value = serde_json::from_slice(&line)
+                .map_err(|e| format!("invalid T3 event at {} byte {offset}: {e}", path.display()))?;
+            let event = v.get("event").and_then(Value::as_str).ok_or("missing T3 event name")?;
+            offset += line.len() as u64;
+            let ts_ms = v.get("ts").and_then(Value::as_str).and_then(parse_ts_ms).unwrap_or(indexed_at);
+            let props = v.get("properties").and_then(Value::as_object);
+            let raw_driver = props
+                .and_then(|p| p.get("driver").or_else(|| p.get("provider")))
+                .and_then(Value::as_str);
+            let harness = raw_driver.map(normalize_harness);
+            let session_id = props
+                .and_then(|p| p.get("providerThreadId").or_else(|| p.get("threadId")))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let turn_id = props
+                .and_then(|p| p.get("providerTurnId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let item_id = props
+                .and_then(|p| p.get("itemId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let status = props
+                .and_then(|p| p.get("status").or_else(|| p.get("terminalStatus")))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let model = props
+                .and_then(|p| p.get("model"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+
+            let (duration_ms, input_tok, cache_read_tok, output_tok) = match event {
+                "provider.turn.trace" => {
+                    let dur = compute_turn_duration_ms(props);
+                    let tok = extract_turn_tokens(props);
+                    (
+                        dur,
+                        tok.input.map(|n| n as i64),
+                        tok.cache_read.map(|n| n as i64),
+                        tok.output.map(|n| n as i64),
+                    )
+                }
+                "provider.tool.trace" => {
+                    let dur = props.and_then(|p| p.get("durationMs")).and_then(Value::as_i64);
+                    (dur, None, None, None)
+                }
+                _ => {
+                    let dur = props.and_then(|p| p.get("durationMs")).and_then(Value::as_i64);
+                    let inp = props.and_then(|p| p.get("inputTokens")).and_then(Value::as_i64);
+                    let cr = props.and_then(|p| p.get("cachedInputTokens")).and_then(Value::as_i64);
+                    let out = props.and_then(|p| p.get("outputTokens")).and_then(Value::as_i64);
+                    (dur, inp, cr, out)
+                }
+            };
+
+            let payload_json = props.map(|p| Value::Object(p.clone()).to_string());
+            insert_event
+                .execute(params![
+                    ts_ms,
+                    event,
+                    harness,
+                    session_id,
+                    turn_id,
+                    item_id,
+                    status,
+                    model,
+                    duration_ms,
+                    input_tok,
+                    cache_read_tok,
+                    output_tok,
+                    payload_json,
+                ])
+                .map_err(|e| e.to_string())?;
+            stats.events += 1;
+
+            match event {
+                "provider.usage_limits.trace" => {
+                    if let (Some(drv), Some(p)) = (raw_driver, props) {
+                        let provider = normalize_quota_provider(drv);
+                        let checked_ms = p
+                            .get("checkedAt")
+                            .and_then(Value::as_str)
+                            .and_then(parse_ts_ms)
+                            .unwrap_or(ts_ms);
+                        for w in p.get("windows").and_then(Value::as_array).into_iter().flatten() {
+                            let id = w.get("id").and_then(Value::as_str);
+                            let label = w.get("label").and_then(Value::as_str);
+                            let Some(win_label) = normalize_window_label(&provider, id, label) else {
+                                continue;
+                            };
+                            let left = w
+                                .get("leftPercent")
+                                .and_then(Value::as_f64)
+                                .or_else(|| {
+                                    w.get("usedPercent")
+                                        .and_then(Value::as_f64)
+                                        .map(|u| (100.0 - u).clamp(0.0, 100.0))
+                                });
+                            let Some(pct_left) = left else { continue };
+                            stats.quota += insert_quota
+                                .execute(params![checked_ms, provider, win_label, pct_left])
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                "provider.tool.trace" => {
+                    if let (Some(h), Some(p)) = (harness.as_deref(), props) {
+                        let tool_name = p
+                            .get("toolName")
+                            .and_then(Value::as_str)
+                            .or_else(|| p.get("toolType").and_then(Value::as_str));
+                        let tool_ts = p
+                            .get("completedAt")
+                            .and_then(Value::as_str)
+                            .and_then(parse_ts_ms)
+                            .or_else(|| p.get("startedAt").and_then(Value::as_str).and_then(parse_ts_ms))
+                            .unwrap_or(ts_ms);
+                        let is_err = p.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                        insert_live
+                            .execute(params![
+                                tool_ts,
+                                h,
+                                session_id.as_deref(),
+                                tool_name,
+                                duration_ms,
+                                i64::from(is_err),
+                            ])
+                            .map_err(|e| e.to_string())?;
+                        if !has_native_session_parser(h) {
+                            if let Some(sid) = session_id.as_deref() {
+                                touched_sessions.insert((h.to_owned(), sid.to_owned()));
+                            }
+                        }
+                    }
+                }
+                "provider.turn.trace" => {
+                    if let (Some(h), Some(sid)) = (harness.as_deref(), session_id.as_deref()) {
+                        if !has_native_session_parser(h) {
+                            touched_sessions.insert((h.to_owned(), sid.to_owned()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (harness, raw_sid) in &touched_sessions {
+        if rebuild_t3_session(tx, harness, raw_sid, indexed_at)? {
+            stats.sessions += 1;
+        }
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO files (path, harness, session_id, mtime_ms, size_bytes, indexed_at)
+         VALUES (?1, 't3', ?2, ?3, ?4, ?5)",
+        params![path.to_string_lossy(), id, mtime_ms, offset, indexed_at],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(offset)
+}
+
+fn compute_turn_duration_ms(props: Option<&serde_json::Map<String, Value>>) -> Option<i64> {
+    let p = props?;
+    let start = p.get("startedAt").and_then(Value::as_str).and_then(parse_ts_ms)?;
+    let end = p.get("completedAt").and_then(Value::as_str).and_then(parse_ts_ms)?;
+    Some((end - start).max(0))
+}
+
+#[derive(Default)]
+struct TurnTokens {
+    input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    output: Option<u64>,
+    reasoning: Option<u64>,
+}
+
+fn extract_turn_tokens(props: Option<&serde_json::Map<String, Value>>) -> TurnTokens {
+    let Some(p) = props else {
+        return TurnTokens::default();
+    };
+    let turn_usage = p.get("turnTokenUsage").and_then(Value::as_object);
+    let live_usage = p.get("tokenUsage").and_then(Value::as_object);
+    let pick = |turn_key: &str, live_key: &str| {
+        turn_usage
+            .and_then(|u| u.get(turn_key))
+            .and_then(Value::as_u64)
+            .or_else(|| live_usage.and_then(|u| u.get(live_key)).and_then(Value::as_u64))
+    };
+    TurnTokens {
+        input: pick("inputTokens", "inputTokens"),
+        cache_read: pick("cachedInputTokens", "cachedInputTokens"),
+        cache_write: pick("cacheCreationTokens", "cacheCreationTokens"),
+        output: pick("outputTokens", "outputTokens"),
+        reasoning: pick("reasoningTokens", "reasoningOutputTokens"),
+    }
+}
+
+/// Rebuilds `sessions`, `turns`, and `tool_calls` for one T3-only harness session from `t3_events`.
+fn rebuild_t3_session(
+    tx: &Transaction,
+    harness: &str,
+    raw_sid: &str,
+    indexed_at: i64,
+) -> Result<bool, String> {
+    let mut session = SessionData {
+        id: format!("t3:{harness}:{raw_sid}"),
+        harness: harness.to_owned(),
+        ..Default::default()
+    };
+
+    let mut turn_seq_by_id: Vec<(String, usize)> = Vec::new();
+    {
+        let mut st = tx
+            .prepare_cached(
+                "SELECT ts_ms, event, turn_id, model, duration_ms, payload_json
+                 FROM t3_events
+                 WHERE harness = ?1 AND session_id = ?2
+                   AND event IN ('provider.turn.trace', 'provider.tool.trace')
+                 ORDER BY ts_ms ASC, id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![harness, raw_sid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut pending_tools: Vec<(Option<String>, ToolRow)> = Vec::new();
+        for row in rows.flatten() {
+            let (ts_ms, event, turn_id, model, duration_ms, payload_json) = row;
+            let parsed = payload_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let props = parsed.as_ref().and_then(Value::as_object);
+            if event == "provider.turn.trace" {
+                let tok = extract_turn_tokens(props);
+                let cache_read_tok = tok.cache_read.unwrap_or(0);
+                let cache_write_5m_tok = tok.cache_write.unwrap_or(0);
+                let input_tok = tok
+                    .input
+                    .unwrap_or(0)
+                    .saturating_sub(cache_read_tok)
+                    .saturating_sub(cache_write_5m_tok);
+                let turn_ts = props
+                    .and_then(|p| p.get("startedAt").or_else(|| p.get("completedAt")))
+                    .and_then(Value::as_str)
+                    .and_then(parse_ts_ms)
+                    .unwrap_or(ts_ms);
+                let context_window = props
+                    .and_then(|p| p.get("tokenUsage"))
+                    .and_then(Value::as_object)
+                    .and_then(|u| u.get("maxTokens"))
+                    .and_then(Value::as_u64);
+                let stop_reason = props
+                    .and_then(|p| p.get("status"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let seq = session.turns.len();
+                if let Some(tid) = turn_id {
+                    turn_seq_by_id.push((tid, seq));
+                }
+                session.turns.push(TurnRow {
+                    seq,
+                    ts_ms: turn_ts,
+                    model,
+                    input_tok,
+                    cache_read_tok,
+                    cache_write_5m_tok,
+                    output_tok: tok.output.unwrap_or(0),
+                    thinking_tok: tok.reasoning.unwrap_or(0),
+                    context_window,
+                    duration_ms,
+                    stop_reason,
+                    ..Default::default()
+                });
+            } else if event == "provider.tool.trace" {
+                let tool_name = props
+                    .and_then(|p| p.get("toolName").or_else(|| p.get("toolType")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                let tool_ts = props
+                    .and_then(|p| p.get("startedAt").or_else(|| p.get("completedAt")))
+                    .and_then(Value::as_str)
+                    .and_then(parse_ts_ms)
+                    .unwrap_or(ts_ms);
+                let arg_bytes = props
+                    .and_then(|p| p.get("argBytes"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let result_bytes = props
+                    .and_then(|p| p.get("resultBytes"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let is_error = props
+                    .and_then(|p| p.get("isError"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                pending_tools.push((
+                    turn_id,
+                    ToolRow {
+                        turn_seq: 0,
+                        ts_ms: tool_ts,
+                        tool_name,
+                        arg_bytes,
+                        result_bytes,
+                        duration_ms,
+                        is_error,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        for (tid, mut tool) in pending_tools {
+            if let Some(seq) = tid
+                .as_deref()
+                .and_then(|id| turn_seq_by_id.iter().find(|(k, _)| k == id).map(|(_, s)| *s))
+            {
+                tool.turn_seq = seq;
+            }
+            session.tools.push(tool);
+        }
+    }
+
+    if session.turns.is_empty() && session.tools.is_empty() {
+        return Ok(false);
+    }
+
+    finalize_session(&mut session);
+    let meta = FileMeta {
+        path: format!("t3-session://{harness}/{raw_sid}"),
+        harness: harness.to_owned(),
+        session_id: session.id.clone(),
+        mtime_ms: session.ended_ms.unwrap_or(indexed_at),
+        size_bytes: session.turns.len() as u64,
+    };
+    upsert_session(tx, &meta, &session, indexed_at, None).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use super::*;
+    use crate::db::open_db;
+
+    #[test]
+    fn moved_data_directory_keeps_live_and_archived_watermarks() {
+        let home = std::env::temp_dir().join(format!("traka-cutover-{}", std::process::id()));
+        let legacy = home.join(".local/share/harness-trace");
+        fs::create_dir_all(&legacy).unwrap();
+        let mut db = open_db(&legacy.join("trace.db")).unwrap();
+        let log = legacy.join("t3-events.ndjson");
+        let event = b"{\"event\":\"sample\",\"ts\":\"2026-12-11T00:00:00Z\"}\n";
+        fs::write(&log, event).unwrap();
+        assert_eq!(ingest_path(&mut db, &log, false, Some(1)).unwrap().events, 1);
+        fs::write(&log, event).unwrap();
+        assert_eq!(ingest_path(&mut db, &log, false, None).unwrap().events, 1);
+        drop(db);
+        let path = crate::db::default_db_path(&home);
+        fs::rename(&legacy, path.parent().unwrap()).unwrap();
+        let mut db = open_db(&path).unwrap();
+        assert_eq!(ingest(&mut db, &home, false).unwrap().events, 0);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM t3_events", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+        drop(db);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn rotates_only_committed_lines_and_drains_old_handles_before_sealing() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("traka-rotate-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("t3-events.ndjson");
+        let mut db = open_db(&dir.join("trace.db")).unwrap();
+        let mut secondary = open_db(&dir.join("other.db")).unwrap();
+        let mut old = OpenOptions::new().append(true).create(true).open(&live).unwrap();
+        let first = b"{\"event\":\"first\"}\n";
+        let late = b"{\"event\":\"late\"}\n";
+        old.write_all(&first[..first.len()-1]).unwrap();
+        assert_eq!(ingest_path(&mut db, &live, false, Some(1)).unwrap().events, 0);
+        assert!(!dir.join("archive").exists());
+        old.write_all(b"\n").unwrap();
+        ingest_path(&mut secondary, &live, false, None).unwrap();
+        assert_eq!(ingest_path(&mut db, &live, false, Some(1)).unwrap().events, 1);
+        let raw = chunks(&dir.join("archive")).unwrap().into_keys().next().unwrap();
+        assert!(raw.exists());
+        assert_eq!(fs::metadata(&live).unwrap().len(), 0);
+        old.write_all(late).unwrap();
+        drop(old);
+        fs::write(&live, b"{\"event\":\"fresh\"}\n").unwrap();
+        assert_eq!(ingest_path(&mut db, &live, false, Some(100)).unwrap().events, 2);
+        assert!(!raw.exists());
+        let sealed = raw.with_extension("ndjson.zst");
+        let decoded = Command::new(ZSTD).arg("-dc").arg(&sealed).output().unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout, [first.as_slice(), late.as_slice()].concat());
+        assert_eq!(ingest_path(&mut secondary, &live, false, None).unwrap().events, 2);
+        assert_eq!(ingest_path(&mut db, &live, false, None).unwrap().events, 0);
+        assert_eq!(ingest_path(&mut db, &live, true, None).unwrap().events, 3);
+        for c in [&db, &secondary] {
+            let count: (u64, u64) = c.query_row("SELECT count(*), count(DISTINCT event) FROM t3_events",
+                [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(count, (3, 3));
+        }
+        fs::write(&sealed, b"broken").unwrap();
+        assert!(ingest_path(&mut db, &live, true, None).is_err());
+        assert_eq!(db.query_row("SELECT count(*) FROM t3_events", [], |r| r.get::<_, u64>(0)).unwrap(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ingests_t3_turns_tools_and_quota_incrementally_without_duplicating_native_harnesses() {
+        let dir = std::env::temp_dir().join(format!("traka-t3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("trace.db");
+        let log_path = dir.join("t3-events.ndjson");
+        let mut conn = open_db(&db_path).unwrap();
+
+        let batch1 = [
+            // Non-native harness (grok): should land in t3_events, sessions, turns, and tool_calls.
+            serde_json::json!({
+                "ts": "2026-11-30T18:00:05.000Z",
+                "event": "provider.turn.trace",
+                "properties": {
+                    "driver": "grok",
+                    "providerTurnId": "turn-1",
+                    "providerThreadId": "thread-grok-1",
+                    "status": "completed",
+                    "model": "grok-4.7",
+                    "startedAt": "2026-11-30T18:00:00.000Z",
+                    "completedAt": "2026-11-30T18:00:05.000Z",
+                    "tokenUsage": { "usedTokens": 10200, "maxTokens": 500000 },
+                    "turnTokenUsage": {
+                        "inputTokens": 10000,
+                        "cachedInputTokens": 8000,
+                        "cacheCreationTokens": 0,
+                        "outputTokens": 200,
+                        "reasoningTokens": 50
+                    }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "ts": "2026-11-30T18:00:03.000Z",
+                "event": "provider.tool.trace",
+                "properties": {
+                    "driver": "grok",
+                    "providerThreadId": "thread-grok-1",
+                    "providerTurnId": "turn-1",
+                    "itemId": "tool-1",
+                    "toolType": "command_execution",
+                    "toolName": "command_execution",
+                    "status": "completed",
+                    "isError": false,
+                    "startedAt": "2026-11-30T18:00:01.000Z",
+                    "completedAt": "2026-11-30T18:00:03.000Z",
+                    "durationMs": 2000,
+                    "argBytes": 24,
+                    "resultBytes": 128
+                }
+            })
+            .to_string(),
+            // Native harness (claudeAgent): stays in t3_events & live_events, NOT duplicated in turns.
+            serde_json::json!({
+                "ts": "2026-11-30T18:00:10.000Z",
+                "event": "provider.turn.trace",
+                "properties": {
+                    "driver": "claudeAgent",
+                    "providerTurnId": "turn-c1",
+                    "providerThreadId": "thread-claude-1",
+                    "status": "completed",
+                    "model": "claude-opus-4-6",
+                    "startedAt": "2026-11-30T18:00:08.000Z",
+                    "completedAt": "2026-11-30T18:00:10.000Z",
+                    "turnTokenUsage": { "inputTokens": 5000, "cachedInputTokens": 4000, "outputTokens": 100 }
+                }
+            })
+            .to_string(),
+            // Usage limits for non-Claude + Claude providers.
+            serde_json::json!({
+                "ts": "2026-11-30T18:01:00.000Z",
+                "event": "provider.usage_limits.trace",
+                "properties": {
+                    "driver": "antigravity",
+                    "instanceId": "antigravity",
+                    "checkedAt": "2026-11-30T18:01:00.000Z",
+                    "windows": [
+                        { "id": "gemini_5h", "label": "Gemini 5h", "usedPercent": 25.0, "leftPercent": 75.0 }
+                    ]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&log_path, &batch1).unwrap();
+
+        let s1 = ingest_path(&mut conn, &log_path, false, None).unwrap();
+        assert_eq!(s1, T3IngestStats { events: 4, quota: 1, sessions: 1 });
+        // Second call with unchanged file is a no-op.
+        let s2 = ingest_path(&mut conn, &log_path, false, None).unwrap();
+        assert_eq!(s2, T3IngestStats::default());
+
+        // Append a second Grok turn 10 minutes later; verify incremental seek + gap_ms computation.
+        let line2 = serde_json::json!({
+            "ts": "2026-11-30T18:10:05.000Z",
+            "event": "provider.turn.trace",
+            "properties": {
+                "driver": "grok",
+                "providerTurnId": "turn-2",
+                "providerThreadId": "thread-grok-1",
+                "status": "completed",
+                "model": "grok-4.7",
+                "startedAt": "2026-11-30T18:10:00.000Z",
+                "completedAt": "2026-11-30T18:10:05.000Z",
+                "turnTokenUsage": {
+                    "inputTokens": 12000,
+                    "cachedInputTokens": 6000,
+                    "cacheCreationTokens": 0,
+                    "outputTokens": 150
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        use std::io::Write;
+        f.write_all(line2.as_bytes()).unwrap();
+        drop(f);
+
+        let s3 = ingest_path(&mut conn, &log_path, false, None).unwrap();
+        assert_eq!(s3, T3IngestStats { events: 1, quota: 0, sessions: 1 });
+
+        // Verify turns: only 2 grok turns (0 claude turns), with accurate uncached input_tok + gap_ms.
+        let turns: Vec<(String, i64, i64, Option<i64>, f64)> = {
+            let mut st = conn
+                .prepare("SELECT harness, input_tok, cache_read_tok, gap_ms, cache_hit_pct FROM turns ORDER BY seq")
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0], ("grok".into(), 2000, 8000, None, 80.0));
+        assert_eq!(turns[1], ("grok".into(), 6000, 6000, Some(600_000), 50.0));
+
+        // Verify quota_samples has the antigravity sample.
+        let pct: f64 = conn
+            .query_row(
+                "SELECT pct_left FROM quota_samples WHERE provider = 'antigravity' AND window_label = 'Gemini 5h'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pct, 75.0);
+
+        // Verify window label normalization unifies Antigravity & Codex label schemes.
+        assert_eq!(
+            normalize_window_label("antigravity", Some("3p-weekly"), Some("Claude and GPT models · Weekly")).as_deref(),
+            Some("Claude+GPT 7d")
+        );
+        assert_eq!(
+            normalize_window_label("antigravity", Some("gemini-weekly"), Some("Gemini Models · Weekly")).as_deref(),
+            Some("Gemini 7d")
+        );
+        assert_eq!(
+            normalize_window_label("codex", Some("weekly"), Some("Weekly")).as_deref(),
+            Some("7d")
+        );
+        assert_eq!(
+            normalize_window_label("codex", Some("five_hour"), Some("Session")).as_deref(),
+            Some("5h")
+        );
+
+        // Verify live_events recorded the t3-tool row.
+        let live_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM live_events WHERE event = 't3-tool' AND harness = 'grok'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(live_cnt, 1);
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

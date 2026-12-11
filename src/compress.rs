@@ -1,0 +1,422 @@
+//! Safe lossless macOS APFS transparent compression (`ditto --hfsCompression`) and optional
+//! zstd cold archiving of indexed transcripts.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::macos::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::db;
+
+const UF_COMPRESSED: u32 = 0x20;
+const MIN_BYTES: u64 = 4096;
+
+#[derive(Default)]
+pub struct BucketStats {
+    pub files: usize,
+    pub apparent: u64,
+    pub physical_before: u64,
+    pub physical_after: u64,
+    pub compressed_count: usize,
+    pub skipped: usize,
+    pub errors: usize,
+}
+
+#[derive(Clone)]
+struct Candidate {
+    harness: &'static str,
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+    inode: u64,
+    blocks: u64,
+}
+
+pub fn run(
+    home: &Path,
+    db_path: &Path,
+    days: u32,
+    apply: bool,
+    include_brain: bool,
+    cold_archive_days: Option<u32>,
+    archive_dir: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(cold_days) = cold_archive_days {
+        let out_dir = archive_dir.ok_or("--archive-dir is required with --cold-archive-days")?;
+        cold_archive(home, db_path, cold_days, out_dir, apply)?;
+    }
+
+    let cutoff_ms = jiff::Timestamp::now().as_millisecond() - i64::from(days) * 86_400_000;
+    let candidates = collect_candidates(home, cutoff_ms, include_brain);
+
+    let mut summary: BTreeMap<&'static str, BucketStats> = BTreeMap::new();
+    for c in &candidates {
+        let s = summary.entry(c.harness).or_default();
+        s.files += 1;
+        s.apparent += c.size;
+        s.physical_before += c.blocks * 512;
+    }
+
+    if !apply {
+        println!(
+            "Dry-run APFS compression (`--days {days}`{}): {} eligible uncompressed files (>= 4 KB, non-WAL-DB)",
+            if include_brain { ", --include-brain" } else { "" },
+            candidates.len()
+        );
+        let (mut tot_app, mut tot_phys) = (0u64, 0u64);
+        for (h, s) in &summary {
+            tot_app += s.apparent;
+            tot_phys += s.physical_before;
+            println!("  {:<12} {:>5} files  apparent={}  physical={}", h, s.files, fmt_bytes(s.apparent), fmt_bytes(s.physical_before));
+        }
+        println!("  {:<12} {:>5} files  apparent={}  physical={}", "TOTAL", candidates.len(), fmt_bytes(tot_app), fmt_bytes(tot_phys));
+        println!("Re-run with `--apply` to losslessly APFS-compress in place (preserves path, size, and mtime).");
+        return Ok(());
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let results: Mutex<BTreeMap<&'static str, BucketStats>> = Mutex::new(BTreeMap::new());
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local: BTreeMap<&'static str, BucketStats> = BTreeMap::new();
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(c) = candidates.get(i) else { break };
+                    let s = local.entry(c.harness).or_default();
+                    s.files += 1;
+                    s.apparent += c.size;
+                    s.physical_before += c.blocks * 512;
+                    match compress_one(c, i) {
+                        Ok(Some(new_blocks)) => {
+                            s.compressed_count += 1;
+                            s.physical_after += new_blocks * 512;
+                        }
+                        Ok(None) => {
+                            s.skipped += 1;
+                            s.physical_after += c.blocks * 512;
+                        }
+                        Err(e) => {
+                            eprintln!("compress {}: {e}", c.path.display());
+                            s.errors += 1;
+                            s.physical_after += c.blocks * 512;
+                        }
+                    }
+                }
+                let mut g = results.lock().unwrap_or_else(|e| e.into_inner());
+                for (h, ls) in local {
+                    let gs = g.entry(h).or_default();
+                    gs.files += ls.files;
+                    gs.apparent += ls.apparent;
+                    gs.physical_before += ls.physical_before;
+                    gs.physical_after += ls.physical_after;
+                    gs.compressed_count += ls.compressed_count;
+                    gs.skipped += ls.skipped;
+                    gs.errors += ls.errors;
+                }
+            });
+        }
+    });
+
+    let res = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (mut tot_b, mut tot_a, mut tot_ok, mut tot_skip, mut tot_err) = (0u64, 0u64, 0usize, 0usize, 0usize);
+    println!("APFS lossless compression (`--days {days}`):");
+    for (h, s) in &res {
+        tot_b += s.physical_before;
+        tot_a += s.physical_after;
+        tot_ok += s.compressed_count;
+        tot_skip += s.skipped;
+        tot_err += s.errors;
+        println!(
+            "  {:<12} compressed={:<5} skipped={:<4} errors={:<2}  {} -> {} (saved {})",
+            h,
+            s.compressed_count,
+            s.skipped,
+            s.errors,
+            fmt_bytes(s.physical_before),
+            fmt_bytes(s.physical_after),
+            fmt_bytes(s.physical_before.saturating_sub(s.physical_after))
+        );
+    }
+    println!(
+        "TOTAL: compressed={tot_ok} skipped={tot_skip} errors={tot_err}  {} -> {} (reclaimed {})",
+        fmt_bytes(tot_b),
+        fmt_bytes(tot_a),
+        fmt_bytes(tot_b.saturating_sub(tot_a))
+    );
+    Ok(())
+}
+
+fn collect_candidates(home: &Path, cutoff_ms: i64, include_brain: bool) -> Vec<Candidate> {
+    let mut roots: Vec<(&'static str, PathBuf)> = vec![
+        ("claude", home.join(".claude/projects")),
+        ("t3-provider", home.join(".t3/userdata/logs/provider")),
+        ("codex", home.join(".codex/sessions")),
+        ("codex", home.join(".codex/archived_sessions")),
+        ("agy", home.join(".gemini/antigravity-cli/conversations")),
+    ];
+    if include_brain {
+        roots.push(("agy-brain", home.join(".gemini/antigravity-cli/brain")));
+    }
+    let mut out = Vec::new();
+    for (harness, root) in roots {
+        walk_candidates(harness, &root, cutoff_ms, &mut out);
+    }
+    out
+}
+
+fn walk_candidates(harness: &'static str, dir: &Path, cutoff_ms: i64, out: &mut Vec<Candidate>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if harness != "t3-provider" { walk_candidates(harness, &p, cutoff_ms, out); }
+            continue;
+        }
+        if harness == "t3-provider" && (p.extension().is_none_or(|e| e != "log") || meta.st_nlink() != 1) {
+            continue;
+        }
+        if !meta.is_file() || meta.len() < MIN_BYTES {
+            continue;
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        if name.starts_with(".traka-comp.")
+            || name.ends_with("-wal")
+            || name.ends_with("-shm")
+            || name.ends_with(".lock")
+            || name.ends_with(".tmp")
+        {
+            continue;
+        }
+        if p.extension().is_some_and(|e| e == "db") {
+            let wal = PathBuf::from(format!("{}-wal", p.display()));
+            let shm = PathBuf::from(format!("{}-shm", p.display()));
+            if wal.exists() || shm.exists() {
+                continue;
+            }
+        }
+        if (meta.st_flags() & UF_COMPRESSED) != 0 {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else { continue };
+        let Some(mtime_ms) = modified.duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_millis()).ok()) else {
+            continue;
+        };
+        if mtime_ms >= cutoff_ms {
+            continue;
+        }
+        out.push(Candidate { harness, path: p, size: meta.len(), modified, inode: meta.st_ino(), blocks: meta.st_blocks() });
+    }
+}
+
+pub(crate) fn is_open(path: &Path) -> Result<bool, String> {
+    let result = Command::new("/usr/sbin/lsof").args(["-nP", "-t", "--"]).arg(path)
+        .output().map_err(|e| e.to_string())?;
+    match result.status.code() {
+        Some(0) if !result.stdout.is_empty() => Ok(true),
+        Some(1) if result.stdout.is_empty() && result.stderr.is_empty() => Ok(false),
+        _ => Err(format!("cannot check open handles on {}", path.display())),
+    }
+}
+
+/// Losslessly compresses `c.path` via `ditto --hfsCompression` to a sibling temp file, verifies
+/// identical size/mtime + smaller physical blocks + unchanged source, and atomically renames.
+fn compress_one(c: &Candidate, idx: usize) -> Result<Option<u64>, String> {
+    let provider = c.harness == "t3-provider";
+    if provider && is_open(&c.path)? { return Ok(None); }
+    let parent = c.path.parent().ok_or("missing parent")?;
+    let tmp = parent.join(format!(".traka-comp.{}.{idx}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let status = Command::new("/usr/bin/ditto")
+        .arg("--hfsCompression")
+        .arg(&c.path)
+        .arg(&tmp)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        let _ = fs::remove_file(&tmp);
+        return Err("ditto failed".into());
+    }
+    let res = (|| -> Result<Option<u64>, String> {
+        let tm = fs::symlink_metadata(&tmp).map_err(|e| e.to_string())?;
+        if tm.len() != c.size || tm.modified().ok() != Some(c.modified) || tm.st_blocks() >= c.blocks {
+            return Ok(None);
+        }
+        if provider && is_open(&c.path)? { return Ok(None); }
+        let unchanged = |m: &fs::Metadata| m.st_ino() == c.inode && m.len() == c.size
+            && m.modified().ok() == Some(c.modified);
+        let cur = fs::symlink_metadata(&c.path).map_err(|e| e.to_string())?;
+        if !unchanged(&cur) { return Ok(None); }
+        // Retain the original inode across replacement in case T3 reopens it during rename.
+        let backup = c.path.with_extension("log.traka-original");
+        if provider { fs::hard_link(&c.path, &backup).map_err(|e| e.to_string())?; }
+        fs::rename(&tmp, &c.path).map_err(|e| e.to_string())?;
+        if provider {
+            if is_open(&backup)? || !unchanged(&fs::metadata(&backup).map_err(|e| e.to_string())?) {
+                return Err(format!("provider log reopened during compression; original retained at {}", backup.display()));
+            }
+            fs::remove_file(backup).map_err(|e| e.to_string())?;
+        }
+        Ok(Some(tm.st_blocks()))
+    })();
+    if !matches!(res, Ok(Some(_))) {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn cold_archive(home: &Path, db_path: &Path, days: u32, archive_dir: &Path, apply: bool) -> Result<(), String> {
+    let conn = db::open_db(db_path)?;
+    let indexed = db::load_file_watermarks(&conn)?;
+    let cutoff_ms = jiff::Timestamp::now().as_millisecond() - i64::from(days) * 86_400_000;
+    let sub_root = home.join(".claude/projects");
+    let mut sub_files = Vec::new();
+    walk_subagents(&sub_root, cutoff_ms, &mut sub_files);
+    let ready: Vec<PathBuf> = sub_files
+        .into_iter()
+        .filter(|p| indexed.contains_key(p.to_string_lossy().as_ref()))
+        .collect();
+    if !apply {
+        let bytes: u64 = ready.iter().filter_map(|p| fs::metadata(p).ok().map(|m| m.len())).sum();
+        println!(
+            "Cold archive dry-run (--cold-archive-days {days}): {} indexed Claude subagent JSONLs ({}) ready for zstd archive -> {}",
+            ready.len(),
+            fmt_bytes(bytes),
+            archive_dir.display()
+        );
+        return Ok(());
+    }
+    if ready.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(archive_dir).map_err(|e| e.to_string())?;
+    let list_file = archive_dir.join(format!("claude-subagents-{days}d.files"));
+    let tar_zst = archive_dir.join(format!("claude-subagents-{days}d-{}.tar.zst", jiff::Timestamp::now().as_second()));
+    let list_body: String = ready.iter().map(|p| format!("{}\n", p.display())).collect();
+    fs::write(&list_file, list_body).map_err(|e| e.to_string())?;
+    let status = Command::new("/usr/bin/tar")
+        .args(["--use-compress-program=/opt/homebrew/bin/zstd -19 -T0", "-cf"])
+        .arg(&tar_zst)
+        .arg("-T")
+        .arg(&list_file)
+        .status()
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&list_file);
+    if !status.success() {
+        return Err("tar/zstd archive failed".into());
+    }
+    let test = Command::new("/opt/homebrew/bin/zstd").args(["-t"]).arg(&tar_zst).status().map_err(|e| e.to_string())?;
+    if !test.success() {
+        return Err("zstd integrity test failed; originals kept".into());
+    }
+    let mut removed = 0usize;
+    for p in &ready {
+        if fs::remove_file(p).is_ok() {
+            removed += 1;
+        }
+    }
+    println!("Cold-archived and pruned {removed} indexed Claude subagent files -> {}", tar_zst.display());
+    Ok(())
+}
+
+fn walk_subagents(dir: &Path, cutoff_ms: i64, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            walk_subagents(&p, cutoff_ms, out);
+        } else if p.extension().is_some_and(|e| e == "jsonl") && p.components().any(|c| c.as_os_str() == "subagents") {
+            if let Ok(m) = fs::metadata(&p) {
+                if let Some(ms) = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_millis()).ok()) {
+                    if ms < cutoff_ms {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn fmt_bytes(b: u64) -> String {
+    let mut v = b as f64;
+    for u in ["B", "KB", "MB", "GB", "TB"] {
+        if v < 1024.0 {
+            return format!("{v:.1}{u}");
+        }
+        v /= 1024.0;
+    }
+    format!("{v:.1}PB")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_compresses_closed_old_provider_logs_in_the_provider_directory() {
+        let home = std::env::temp_dir().join(format!("traka-provider-{}", std::process::id()));
+        let dir = home.join(".t3/userdata/logs/provider");
+        fs::create_dir_all(dir.join("child")).unwrap();
+        let old = UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+        let payload = b"provider-event\n".repeat(10000);
+        for name in ["old.log", "active.log", "other.json", "child/nested.log"] {
+            let path = dir.join(name);
+            fs::write(&path, &payload).unwrap();
+            fs::File::open(path).unwrap().set_modified(old).unwrap();
+        }
+        fs::write(dir.join("recent.log"), &payload).unwrap();
+        std::os::unix::fs::symlink(dir.join("old.log"), dir.join("link.log")).unwrap();
+        let mut candidates = collect_candidates(&home, 1_700_000_001_000, false);
+        candidates.sort_by(|a,b| a.path.cmp(&b.path));
+        assert_eq!(candidates.len(), 2);
+        let handle = fs::OpenOptions::new().append(true).open(dir.join("active.log")).unwrap();
+        assert_eq!(compress_one(&candidates[0], 0).unwrap(), None);
+        assert!(compress_one(&candidates[1], 1).unwrap().is_some());
+        assert_eq!(fs::read(dir.join("old.log")).unwrap(), payload);
+        assert_eq!(fs::metadata(dir.join("old.log")).unwrap().modified().unwrap(), old);
+        drop(handle);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn apfs_compression_preserves_bytes_size_and_mtime() {
+        let dir = std::env::temp_dir().join(format!("traka-comp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.jsonl");
+        let payload = "{\"type\":\"assistant\",\"text\":\"cache hit test line 0123456789abcdef\"}\n".repeat(4000);
+        fs::write(&path, payload.as_bytes()).unwrap();
+        let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(old_time).unwrap();
+        drop(f);
+
+        let before = fs::symlink_metadata(&path).unwrap();
+        let cand = Candidate {
+            harness: "claude",
+            path: path.clone(),
+            size: before.len(),
+            modified: old_time,
+            inode: before.st_ino(),
+            blocks: before.st_blocks(),
+        };
+        let new_blocks = compress_one(&cand, 0).unwrap().expect("should compress");
+        let after = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_ne!(after.st_flags() & UF_COMPRESSED, 0);
+        assert!(new_blocks < before.st_blocks());
+        assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
