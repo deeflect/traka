@@ -9,12 +9,12 @@
 </p>
 
 <p align="center">
-  <strong>Local telemetry for your coding agents. It saw that.</strong><br>
+  <strong>Telemetry for coding agents — one Rust binary, every lap logged.</strong><br>
   Single Rust binary · SQLite WAL · &lt;4 ms hooks · APFS compression · Keychain-encrypted prompts · MIT
 </p>
 
 <p align="center">
-  <img src="assets/og-home.png" alt="traka — local agent telemetry, <4 ms" width="100%">
+  <img src="assets/og-home.png" alt="traka — Telemetry for coding agents" width="100%">
 </p>
 
 **traka** is a single-binary Rust CLI that indexes the transcripts, hooks, OTLP logs, and guardrail decisions already written by Claude Code, Codex CLI, Antigravity, T3 Code, and [`nope`](https://github.com/deeflect/nope) into one local SQLite WAL database. It shows where tokens go, which files get re-read 40 times, what busts your KV cache, and where agents hit guardrail or permission walls. Nothing leaves your machine.
