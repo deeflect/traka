@@ -43,13 +43,13 @@ fn period(
     let mut out = Map::new();
     for sql in [
         format!("SELECT COUNT(*) sessions FROM sessions WHERE started_ms >= ?1 AND started_ms < ?2 AND {HARNESS}"),
-        format!("SELECT COUNT(*) turns, COALESCE(SUM(input_tok),0) input_tokens,
-            COALESCE(SUM(input_tok+cache_write_5m_tok+cache_write_1h_tok),0) fresh_input_tokens,
-            COALESCE(SUM(input_tok+cache_write_5m_tok+cache_write_1h_tok) FILTER (WHERE bust_reason IN ('mid_session_bust','ttl_gap')),0) fresh_at_cache_drop,
-            COALESCE(SUM(cache_read_tok),0) cache_read_tokens, COALESCE(SUM(output_tok),0) output_tokens,
-            {CACHE_PCT} cache_hit_pct, COUNT(*) FILTER (WHERE bust_reason!='cold') cache_busts
-            FROM turns WHERE {TIME} AND {HARNESS}"),
-        format!("SELECT COUNT(*) tool_calls, 100.0*AVG(is_error) tool_error_pct FROM tool_calls WHERE {TIME} AND {HARNESS}"),
+        format!("SELECT COALESCE(SUM(n),0) turns, COALESCE(SUM(input_tok),0) input_tokens,
+            COALESCE(SUM(fresh),0) fresh_input_tokens, COALESCE(SUM(drops),0) fresh_at_cache_drop,
+            COALESCE(SUM(cached),0) cache_read_tokens, COALESCE(SUM(output),0) output_tokens,
+            100.0*SUM(cached)/SUM(fresh+cached) cache_hit_pct, COALESCE(SUM(busts),0) cache_busts
+            FROM temp.turn_totals WHERE {TIME} AND {HARNESS}"),
+        format!("SELECT COALESCE(SUM(n),0) tool_calls, 100.0*(1.0*SUM(errors)/SUM(n)) tool_error_pct
+            FROM temp.tool_totals WHERE {TIME} AND {HARNESS}"),
         format!("SELECT COUNT(*) FILTER (WHERE {BLOCK}) nope_blocks,
             COUNT(*) FILTER (WHERE outcome='nudge') nope_nudges,
             COUNT(*) FILTER (WHERE outcome IN ('fail','failure')) nope_failures,
@@ -99,6 +99,18 @@ fn comparison(
 fn stats(conn: &Connection, now: i64, days: u32, harness: Option<&str>) -> Result<Value> {
     let span = i64::from(days) * DAY;
     let start = now - span;
+    // Scan each large table once. Keep counts so ratios stay weighted across harnesses.
+    conn.execute_batch("DROP TABLE IF EXISTS temp.turn_totals; DROP TABLE IF EXISTS temp.tool_totals;")?;
+    let bounds = params![start - span, start, now];
+    conn.execute("CREATE TEMP TABLE turn_totals AS
+        SELECT harness,MIN(ts_ms) ts_ms,COUNT(*) n,SUM(input_tok) input_tok,
+        SUM(input_tok+cache_write_5m_tok+cache_write_1h_tok) fresh,
+        SUM(input_tok+cache_write_5m_tok+cache_write_1h_tok) FILTER (WHERE bust_reason IN ('mid_session_bust','ttl_gap')) drops,
+        SUM(cache_read_tok) cached,SUM(output_tok) output,COUNT(*) FILTER (WHERE bust_reason!='cold') busts
+        FROM turns WHERE ts_ms BETWEEN ?1 AND ?3 GROUP BY harness,ts_ms>=?2",bounds)?;
+    conn.execute("CREATE TEMP TABLE tool_totals AS
+        SELECT harness,MIN(ts_ms) ts_ms,COUNT(*) n,SUM(is_error) errors
+        FROM tool_calls WHERE ts_ms BETWEEN ?1 AND ?3 GROUP BY harness,ts_ms>=?2",bounds)?;
     let total = comparison(conn, start, now, span, harness)?;
     let mut harnesses = Map::new();
     for h in ["claude", "codex", "agy"] {
@@ -268,6 +280,8 @@ mod tests {
                 cache_write_1h_tok,output_tok,thinking_tok,prompt_tok_est,bust_reason) VALUES
             ('a',0,'agy',0,80,20,0,0,4,0,100,'cold'),('b',0,'agy',86400000,20,60,20,0,8,0,100,'ttl_gap'),
             ('c',0,'codex',172800000,0,0,0,0,3,0,0,NULL),('future',0,'agy',172800001,500,0,0,0,1,0,500,NULL);
+            INSERT INTO tool_calls(session_id,turn_seq,harness,ts_ms,tool_name,is_error) VALUES
+            ('b',0,'agy',86400000,'x',1),('b',0,'agy',86400001,'x',0),('c',0,'codex',172800000,'x',0);
             INSERT INTO guard_compactions(ts_ms,cwd,trigger,session_id,dedupe_key) VALUES
             (86400000,'/p','auto','b','1'),(86400000,'/p','auto',NULL,'2');
             INSERT INTO compactions(session_id,harness,ts_ms) VALUES ('c','codex',172800000);
@@ -285,6 +299,11 @@ mod tests {
         assert_eq!(total["delta"]["output_tokens"], 7);
         assert_eq!(total["delta"]["cache_hit_pct"], 40.0);
         assert_eq!(total["current"]["cache_busts"], 1);
+        assert_eq!(total["current"]["fresh_at_cache_drop"], 40);
+        assert_eq!(total["current"]["tool_error_pct"], 100.0 * (1.0/3.0));
+        assert_eq!(parsed["harnesses"]["agy"]["current"]["tool_error_pct"], 50.0);
+        assert_eq!(total["prior"]["tool_calls"], 0);
+        assert!(total["prior"]["tool_error_pct"].is_null());
         assert_eq!(total["current"]["compactions"], 3);
         assert_eq!(total["current"]["nope_blocks"], 1);
         assert_eq!(total["current"]["delegation_median_ms"], 15.0);
@@ -306,7 +325,7 @@ mod tests {
           (11000,'/','auto','a','1'), (11000,'/','auto','b','2'),(16000,'/','auto','a','3');
           INSERT INTO guard_decisions(ts_ms,client,hook,outcome,reason,dedupe_key) VALUES
           (7,'agy','x','nudge','x','1'),(8,'agy','x','fail','x','2')").unwrap();
-        let m = period(&db, 0, 20000, None).unwrap();
+        let m = &stats(&db, DAY, 1, None).unwrap()["total"]["current"];
         assert_eq!(m["compactions"], 3);
         assert_eq!(m["matched_compactions"], 1);
         assert_eq!(m["nope_blocks"], 0);
