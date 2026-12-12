@@ -217,7 +217,7 @@ pub struct SessionData {
     pub prompt_rows: Vec<PromptRow>,
 }
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const QUOTA_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS quota_samples (
     ts_ms INTEGER NOT NULL,
@@ -308,7 +308,7 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let mut conn = Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    conn.busy_timeout(std::time::Duration::from_millis(500)).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_millis(2500)).map_err(|e| e.to_string())?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
@@ -335,6 +335,9 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
     }
 
     init_schema(&tx).map_err(|e| format!("init schema: {e}"))?;
+    if ver < 4 {
+        crate::t3::backfill_delegates(&tx).map_err(|e| format!("migrate delegated tasks: {e}"))?;
+    }
     if ver < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(|e| e.to_string())?;
     }
@@ -359,6 +362,9 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              mtime_ms INTEGER NOT NULL,
              size_bytes INTEGER NOT NULL,
              indexed_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS task_ratings (
+             run_id TEXT PRIMARY KEY, rating TEXT, trial TEXT
          );
          CREATE TABLE IF NOT EXISTS guard_decisions (
              id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, client TEXT NOT NULL,

@@ -167,7 +167,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            3
+            crate::db::SCHEMA_VERSION
         );
         assert_eq!(ingest(&mut db, &home, false).unwrap(), (0, 0));
         let row = r#"{"client":"agy","hook":"safebash","outcome":"deny","reason":"unsafe-shell","session":"abc","time":"2026-12-11T18:35:52.219084+00:00","version":1}"#;

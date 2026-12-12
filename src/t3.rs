@@ -31,6 +31,30 @@ pub fn normalize_harness(driver: &str) -> String {
     }
 }
 
+const DELEGATION: &str = "mcp.delegated_task.finished";
+
+fn delegate_fields(props: &Value) -> (Option<String>, Option<&str>, Option<i64>) {
+    let harness = props["targetProvider"].as_str().map(normalize_harness);
+    let model = props["targetModel"].as_str();
+    let millis = props["durationSeconds"].as_u64()
+        .and_then(|s| i64::try_from(s).ok()?.checked_mul(1000));
+    (harness, model, millis)
+}
+
+pub fn backfill_delegates(tx: &Transaction) -> rusqlite::Result<()> {
+    let mut rows = tx.prepare("SELECT id,payload_json FROM t3_events WHERE event=?1 AND payload_json IS NOT NULL")?;
+    let mut update = tx.prepare("UPDATE t3_events SET harness=coalesce(?1,harness),
+        model=coalesce(?2,model),duration_ms=coalesce(?3,duration_ms) WHERE id=?4")?;
+    let mut rows = rows.query([DELEGATION])?;
+    while let Some(row) = rows.next()? {
+        if let Ok(props) = serde_json::from_str::<Value>(&row.get::<_,String>(1)?) {
+            let (driver, model, duration) = delegate_fields(&props);
+            update.execute(params![driver, model, duration, row.get::<_,i64>(0)?])?;
+        }
+    }
+    Ok(())
+}
+
 fn normalize_quota_provider(driver: &str) -> String {
     match driver.trim() {
         "claudeAgent" | "claude" => "claude".into(),
@@ -364,6 +388,12 @@ fn index_reader(tx: &Transaction, path: &Path, id: &str, mtime_ms: i64,
                 }
             };
 
+            let (harness, model, duration_ms) = if event == DELEGATION {
+                let (target, target_model, duration) = delegate_fields(&v["properties"]);
+                (target.or(harness), target_model.map(str::to_owned).or(model), duration.or(duration_ms))
+            } else {
+                (harness, model, duration_ms)
+            };
             let payload_json = props.map(|p| Value::Object(p.clone()).to_string());
             insert_event
                 .execute(params![
@@ -664,6 +694,26 @@ mod tests {
     use std::fs;
     use super::*;
     use crate::db::open_db;
+
+    #[test]
+    fn delegation_target_and_seconds_survive_ingest_and_backfill() {
+        let dir = std::env::temp_dir().join(format!("traka-target-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trace.db");
+        let log = dir.join("events");
+        let mut db = open_db(&path).unwrap();
+        fs::write(&log, concat!(r#"{"event":"mcp.delegated_task.finished","properties":{"callerProvider":"codex","targetProvider":"claudeAgent","targetModel":"test","durationSeconds":12}}"#, "\n")).unwrap();
+        ingest_path(&mut db, &log, false, None).unwrap();
+        let check = |db: &Connection| assert_eq!(db.query_row("SELECT count(*) FROM t3_events WHERE harness='claude'
+            AND model='test' AND duration_ms=12000 AND json_extract(payload_json,'$.callerProvider')='codex'",
+            [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        check(&db);
+        db.execute_batch("UPDATE t3_events SET harness=NULL,model=NULL,duration_ms=NULL; PRAGMA user_version=3").unwrap();
+        drop(db);
+        check(&open_db(&path).unwrap());
+        check(&open_db(&path).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn moved_data_directory_keeps_live_and_archived_watermarks() {

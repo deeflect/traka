@@ -22,7 +22,7 @@ const DAY: i64 = 86_400_000;
 const TIME: &str = "ts_ms >= ?1 AND ts_ms < ?2";
 const HARNESS: &str = "(?3 IS NULL OR harness = ?3)";
 const CLIENT: &str = "(?3 IS NULL OR client = ?3)";
-const BLOCK: &str = "outcome IN ('deny','fail','failure','nudge')";
+const BLOCK: &str = "outcome='deny'";
 // Guard logs may use an opaque session ID shared only with the decision log.
 const COMPACT_HARNESS: &str = "(?3 IS NULL OR ?3 = COALESCE(
     (SELECT MIN(harness) FROM sessions WHERE id IN (g.session_id, 'claude:' || g.session_id,
@@ -44,15 +44,27 @@ fn period(
     for sql in [
         format!("SELECT COUNT(*) sessions FROM sessions WHERE started_ms >= ?1 AND started_ms < ?2 AND {HARNESS}"),
         format!("SELECT COUNT(*) turns, COALESCE(SUM(input_tok),0) input_tokens,
+            COALESCE(SUM(input_tok+cache_write_5m_tok+cache_write_1h_tok),0) fresh_input_tokens,
+            COALESCE(SUM(input_tok+cache_write_5m_tok+cache_write_1h_tok) FILTER (WHERE bust_reason IN ('mid_session_bust','ttl_gap')),0) fresh_at_cache_drop,
             COALESCE(SUM(cache_read_tok),0) cache_read_tokens, COALESCE(SUM(output_tok),0) output_tokens,
             {CACHE_PCT} cache_hit_pct, COUNT(*) FILTER (WHERE bust_reason!='cold') cache_busts
             FROM turns WHERE {TIME} AND {HARNESS}"),
         format!("SELECT COUNT(*) tool_calls, 100.0*AVG(is_error) tool_error_pct FROM tool_calls WHERE {TIME} AND {HARNESS}"),
-        format!("SELECT COUNT(*) nope_blocks FROM guard_decisions WHERE {TIME} AND {CLIENT} AND {BLOCK}"),
-        format!("SELECT (SELECT COUNT(*) FROM compactions WHERE {TIME} AND {HARNESS}) +
-            (SELECT COUNT(*) FROM guard_compactions g WHERE {TIME} AND {COMPACT_HARNESS}) compactions"),
+        format!("SELECT COUNT(*) FILTER (WHERE {BLOCK}) nope_blocks,
+            COUNT(*) FILTER (WHERE outcome='nudge') nope_nudges,
+            COUNT(*) FILTER (WHERE outcome IN ('fail','failure')) nope_failures,
+            COUNT(*) FILTER (WHERE hook='verify' AND outcome='unknown') verification_unknown
+            FROM guard_decisions WHERE {TIME} AND {CLIENT}"),
+        format!("WITH counts AS (SELECT
+            (SELECT COUNT(*) FROM compactions WHERE {TIME} AND {HARNESS}) native_compactions,
+            COUNT(*) guard_compactions, COUNT(*) FILTER (WHERE EXISTS (
+                SELECT 1 FROM compactions c WHERE c.ts_ms BETWEEN g.ts_ms-5000 AND g.ts_ms+5000
+                  AND c.session_id IN (g.session_id,'claude:'||g.session_id,'agy:'||g.session_id,'codex:'||g.session_id)
+                  AND (?3 IS NULL OR c.harness=?3))) matched_compactions
+            FROM guard_compactions g WHERE {TIME} AND {COMPACT_HARNESS})
+            SELECT *, native_compactions+guard_compactions-matched_compactions compactions FROM counts"),
         format!("SELECT COUNT(*) delegations, {NOT_COMPLETED} delegation_non_completed_pct,
-            {MEDIAN} delegation_median_ms FROM (
+            {MEDIAN} delegation_median_ms, {P95} delegation_p95_ms FROM (
                 SELECT status,duration_ms, ROW_NUMBER() OVER (ORDER BY duration_ms NULLS LAST) rn,
                     COUNT(duration_ms) OVER () n FROM t3_events WHERE {TIME} AND {HARNESS} AND {FINISHED})"),
     ] {
@@ -284,6 +296,22 @@ mod tests {
             stats(&db, 2 * DAY, 1, Some("agy")).unwrap()["total"],
             parsed["harnesses"]["agy"]
         );
+    }
+
+    #[test]
+    fn separate_nudges_and_match_only_same_session_compactions() {
+        let db = crate::db::open_db(Path::new(":memory:")).unwrap();
+        db.execute_batch("INSERT INTO compactions(session_id,harness,ts_ms) VALUES ('claude:a','claude',10000);
+          INSERT INTO guard_compactions(ts_ms,cwd,trigger,session_id,dedupe_key) VALUES
+          (11000,'/','auto','a','1'), (11000,'/','auto','b','2'),(16000,'/','auto','a','3');
+          INSERT INTO guard_decisions(ts_ms,client,hook,outcome,reason,dedupe_key) VALUES
+          (7,'agy','x','nudge','x','1'),(8,'agy','x','fail','x','2')").unwrap();
+        let m = period(&db, 0, 20000, None).unwrap();
+        assert_eq!(m["compactions"], 3);
+        assert_eq!(m["matched_compactions"], 1);
+        assert_eq!(m["nope_blocks"], 0);
+        assert_eq!(m["nope_nudges"], 1);
+        assert_eq!(m["nope_failures"], 1);
     }
 
     #[test]

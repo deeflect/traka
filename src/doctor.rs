@@ -228,7 +228,7 @@ mod tests {
         let find = |name| checks.iter().find(|c| c.check == name).unwrap();
         assert_eq!(find(".claude/settings.json").status, "OK");
         assert_eq!(find("archive bytes").detail, 3);
-        assert_eq!(find("user_version").detail, 3);
+        assert_eq!(find("user_version").detail, db::SCHEMA_VERSION);
         assert_eq!(find("guard_compactions").detail, 0);
         assert!(checks.iter().all(|c| c.status != "FAIL"));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();

@@ -282,7 +282,7 @@ mod tests {
         let mut writer = open_hook_db(&db).unwrap();
         let sessions: i64 = writer.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0)).unwrap();
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!((sessions, version), (0, 3));
+        assert_eq!((sessions, version), (0, crate::db::SCHEMA_VERSION));
         writer.execute_batch("DROP TABLE files; CREATE TABLE files (legacy_value TEXT); INSERT INTO files VALUES ('keep');
                               DROP TABLE quota_samples; PRAGMA user_version = 1").unwrap();
         let hook = open_hook_db(&db).unwrap();

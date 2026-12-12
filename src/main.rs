@@ -13,6 +13,7 @@ mod stats;
 mod otel;
 mod prompts;
 mod proxy;
+mod quality;
 mod report;
 mod t3;
 
@@ -50,6 +51,8 @@ enum Cmd {
         #[command(flatten)]
         window: stats::Window,
     },
+    /// Review T3 task outcomes, or label one run locally for a comparison.
+    Quality(quality::Options),
     /// Rank guard blocks, tool failures, wasted reads, compactions, and slow events
     Friction {
         #[command(flatten)]
@@ -174,6 +177,7 @@ fn main() {
 
     let res = match cli.cmd {
         Cmd::Sync { full } => cmd_sync(&home, &db_path, full),
+        Cmd::Quality(opts) => quality::run(&home, &db_path, opts).map_err(|e|e.to_string()),
         Cmd::Stats { window } => stats::run(&db_path, &window, None),
         Cmd::Friction { window, limit } => stats::run(&db_path, &window, Some(limit)),
         Cmd::Doctor { json } => {
