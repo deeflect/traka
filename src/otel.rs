@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
-use crate::db::{open_db, open_hook_db, QuotaCache};
+use crate::db::{open_db, QuotaCache};
 use crate::t3;
 
 pub fn print_env(port: u16) {
@@ -37,6 +37,10 @@ pub fn print_env(port: u16) {
 
 const MAX_OTLP_BODY: usize = 4 * 1024 * 1024;
 
+fn open_ingest_db(quota_db: &Path) -> Option<Connection> {
+    open_db(quota_db).ok()
+}
+
 pub fn listen(home: &Path, db_path: &Path, port: u16) -> Result<(), String> {
     let conn = open_db(db_path)?;
     let addr = format!("127.0.0.1:{port}");
@@ -53,7 +57,7 @@ pub fn listen(home: &Path, db_path: &Path, port: u16) -> Result<(), String> {
         let mut conn = None;
         let mut ticks: u32 = 0;
         loop {
-            conn = conn.or_else(|| open_hook_db(&quota_db).ok());
+            conn = conn.or_else(|| open_ingest_db(&quota_db));
             if let Some(conn) = &mut conn {
                 quota.ingest(conn);
                 if let Err(e) = t3::ingest(conn, &t3_home, false) {
@@ -562,6 +566,13 @@ mod tests {
 
     fn log_batch(logs: Value) -> Value {
         json!({"resourceLogs": [{"scopeLogs": [{"logRecords": logs}]}]})
+    }
+
+    #[test]
+    fn background_ingest_uses_listener_busy_timeout() {
+        let db = open_ingest_db(Path::new(":memory:")).unwrap();
+        let timeout: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0)).unwrap();
+        assert_eq!(timeout, 2500);
     }
 
     #[test]

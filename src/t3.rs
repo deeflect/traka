@@ -150,6 +150,12 @@ fn identity(meta: &fs::Metadata) -> String {
     format!("{}:{}", meta.dev(), meta.ino())
 }
 
+// APFS can renumber devices on reboot. Keep the dev:ino format for existing
+// watermarks and archive names, but match the inode within this log directory.
+fn same_inode(a: &str, b: &str) -> bool {
+    matches!((a.split_once(':'), b.split_once(':')), (Some((_, x)), Some((_, y))) if x == y)
+}
+
 // Keys are raw, private archive paths. A .zst and its raw input may coexist after a crash.
 fn chunks(dir: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
     let mut chunks = BTreeMap::new();
@@ -199,11 +205,13 @@ fn ingest_path(conn: &mut Connection, live: &Path, full: bool, limit: Option<u64
                 adopt.execute(params![path.to_string_lossy(), old.to_string_lossy()])?;
             }
         }
+        let live_mark = watermark(&tx, live)?;
         for (raw, id) in &chunks {
             // Adopt the committed live offset after rename, including on another or rebuilt DB.
-            tx.execute("UPDATE files SET path=?1 WHERE path=?2 AND session_id=?3
-                AND NOT EXISTS (SELECT 1 FROM files WHERE path=?1)",
-                params![raw.to_string_lossy(), live.to_string_lossy(), id])?;
+            if live_mark.as_ref().is_some_and(|m| same_inode(&m.0, id)) {
+                tx.execute("UPDATE OR IGNORE files SET path=?1 WHERE path=?2",
+                    params![raw.to_string_lossy(), live.to_string_lossy()])?;
+            }
             if raw.try_exists()? {
                 index_raw(&tx, raw, &mut stats)?;
             } else {
@@ -245,7 +253,7 @@ fn index_raw(tx: &Transaction, path: &Path, stats: &mut T3IngestStats) -> Result
     let meta = file.metadata()?;
     let id = identity(&meta);
     let mark = watermark(tx, path)?;
-    let start = mark.filter(|(prev, _, offset)| prev == &id && *offset <= meta.len()).map(|m| m.2);
+    let start = mark.filter(|(prev, _, offset)| same_inode(prev, &id) && *offset <= meta.len()).map(|m| m.2);
     if start == Some(meta.len()) { return Ok(Some((id, meta.len()))); }
     let start = start.unwrap_or(0);
     file.seek(SeekFrom::Start(start))?;
@@ -279,7 +287,7 @@ fn seal(conn: &Connection, raw: &Path) -> ResultBox<()> {
     // Only pre-rename appendFile handles can still write to this retired inode.
     if crate::compress::is_open(raw)? { return Ok(()); }
     let meta = fs::metadata(raw)?;
-    if !watermark(conn, raw)?.is_some_and(|(id, _, n)| id == identity(&meta) && n == meta.len()) {
+    if !watermark(conn, raw)?.is_some_and(|(id, _, n)| same_inode(&id, &identity(&meta)) && n == meta.len()) {
         return Ok(());
     }
     let tmp = raw.with_extension("zst.tmp");
@@ -735,6 +743,57 @@ mod tests {
         assert_eq!(db.query_row("SELECT COUNT(*) FROM t3_events", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
         drop(db);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn device_change_preserves_offset_but_truncation_and_replacement_reset_it() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("traka-device-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("t3-events.ndjson");
+        let mut db = open_db(&dir.join("trace.db")).unwrap();
+        let first = b"{\"event\":\"first\"}\n";
+        fs::write(&live, first).unwrap();
+        assert_eq!(ingest_path(&mut db, &live, false, None).unwrap().events, 1);
+        let meta = fs::metadata(&live).unwrap();
+        let previous = format!("{}:{}", meta.dev() + 1, meta.ino());
+        db.execute("UPDATE files SET session_id=?1 WHERE harness='t3'", [previous]).unwrap();
+        OpenOptions::new().append(true).open(&live).unwrap().write_all(b"{\"event\":\"next\"}\n").unwrap();
+        assert_eq!(ingest_path(&mut db, &live, false, None).unwrap().events, 1);
+        assert_eq!(ingest_path(&mut db, &live, false, None).unwrap().events, 0);
+
+        fs::write(&live, first).unwrap();
+        assert_eq!(fs::metadata(&live).unwrap().ino(), meta.ino());
+        assert_eq!(ingest_path(&mut db, &live, false, None).unwrap().events, 1);
+        fs::rename(&live, dir.join("old")).unwrap();
+        fs::write(&live, first).unwrap();
+        assert_ne!(fs::metadata(&live).unwrap().ino(), meta.ino());
+        assert_eq!(ingest_path(&mut db, &live, false, None).unwrap().events, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archived_offset_survives_device_changes_before_rotation_and_sealing() {
+        let dir = std::env::temp_dir().join(format!("traka-reboot-{}", std::process::id()));
+        let archive = dir.join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        let live = dir.join("t3-events.ndjson");
+        let mut db = open_db(&dir.join("trace.db")).unwrap();
+        let mut secondary = open_db(&dir.join("secondary.db")).unwrap();
+        fs::write(&live, b"{\"event\":\"first\"}\n").unwrap();
+        let meta = fs::metadata(&live).unwrap();
+        for conn in [&mut db, &mut secondary] {
+            assert_eq!(ingest_path(conn, &live, false, None).unwrap().events, 1);
+            let previous = format!("{}:{}", meta.dev() + 1, meta.ino());
+            conn.execute("UPDATE files SET session_id=?1 WHERE harness='t3'", [previous]).unwrap();
+        }
+        let raw = archive.join(format!("t3-events-123-{}_{}.ndjson", meta.dev() + 2, meta.ino()));
+        fs::rename(&live, &raw).unwrap();
+        assert_eq!(ingest_path(&mut db, &live, false, Some(1)).unwrap().events, 0);
+        assert!(!raw.exists());
+        assert!(raw.with_extension("ndjson.zst").exists());
+        assert_eq!(ingest_path(&mut secondary, &live, false, None).unwrap().events, 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
