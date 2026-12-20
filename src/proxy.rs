@@ -78,6 +78,9 @@ pub fn diff_prefix(prev: &[String], cur: &[String]) -> (usize, Option<usize>) {
     (matched, first_diff)
 }
 
+const MAX_BODY: usize = 32 * 1024 * 1024;
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
 type SessionHistory = Arc<Mutex<HashMap<String, (usize, Vec<String>)>>>;
 
 pub fn run_proxy(db_path: &Path, port: u16, upstream: &str) -> Result<(), String> {
@@ -114,6 +117,8 @@ fn handle_client(
     state: &SessionHistory,
     conn: &Arc<Mutex<Connection>>,
 ) -> Result<(), String> {
+    stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT)).map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut req_line = String::new();
     reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
@@ -123,25 +128,37 @@ fn handle_client(
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_len = 0usize;
+    let mut chunked = false;
     loop {
         let mut h = String::new();
-        if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty() {
+        reader.read_line(&mut h).map_err(|e| e.to_string())?;
+        if h == "\r\n" || h == "\n" || h.is_empty() {
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
             let key = k.trim().to_string();
             let val = v.trim().to_string();
             if key.eq_ignore_ascii_case("content-length") {
-                content_len = val.parse::<usize>().unwrap_or(0).min(32 * 1024 * 1024);
+                content_len = val.parse::<usize>().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                // Decoded below; ureq re-frames the body with its own Content-Length.
+                chunked = val.to_ascii_lowercase().contains("chunked");
             } else if !matches!(key.to_ascii_lowercase().as_str(), "host" | "connection" | "accept-encoding") {
                 headers.push((key, val));
             }
         }
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    if content_len > MAX_BODY {
+        let _ = (&stream).write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return Err("request body too large".into());
     }
+    let body = if chunked {
+        crate::otel::decode_chunked(&mut reader, MAX_BODY)?
+    } else {
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+        body
+    };
 
     let fp = fingerprint_request(&body);
     let (turn_num, prefix_match_blocks, first_diff_block) = {
@@ -253,5 +270,67 @@ mod tests {
         assert!(fp1.cache_control_json.is_some());
         assert_eq!(diff_prefix(&fp1.block_hashes, &fp2.block_hashes), (4, Some(4)));
         assert_eq!(diff_prefix(&fp2.block_hashes, &fp3.block_hashes), (0, Some(0)));
+    }
+
+    /// Runs one proxied request against a fake upstream; returns the body the upstream saw.
+    fn proxy_once(raw_request: &[u8]) -> Result<Vec<u8>, String> {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
+        let seen = std::thread::spawn(move || {
+            let (s, _) = upstream.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let (mut len, mut chunked) = (0usize, false);
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                let lower = h.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                chunked |= lower.starts_with("transfer-encoding:") && lower.contains("chunked");
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+            }
+            let body = if chunked {
+                crate::otel::decode_chunked(&mut r, 1 << 20).unwrap()
+            } else {
+                let mut b = vec![0u8; len];
+                r.read_exact(&mut b).unwrap();
+                b
+            };
+            (&s).write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+            body
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.write_all(raw_request).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let state: SessionHistory = Arc::new(Mutex::new(HashMap::new()));
+        let conn = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        handle_client(server, &upstream_url, &agent, &state, &conn)?;
+        Ok(seen.join().unwrap())
+    }
+
+    #[test]
+    fn forwards_a_chunked_request_body() {
+        let req = b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(proxy_once(req).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn a_silent_client_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
+            let state: SessionHistory = Arc::new(Mutex::new(HashMap::new()));
+            let conn = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+            let _ = tx.send(handle_client(server, "http://127.0.0.1:9", &agent, &state, &conn).is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 }
