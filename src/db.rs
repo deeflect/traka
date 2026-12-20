@@ -589,7 +589,12 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_prompts_hash ON prompts(text_hash);
          CREATE INDEX IF NOT EXISTS idx_otel_events_ts ON otel_events(harness, ts_ms);
          CREATE INDEX IF NOT EXISTS idx_proxy_traces_ts ON proxy_traces(ts_ms);
-         CREATE INDEX IF NOT EXISTS idx_errors_harness_ts ON harness_errors(harness, ts_ms);",
+         CREATE INDEX IF NOT EXISTS idx_errors_harness_ts ON harness_errors(harness, ts_ms);
+         CREATE INDEX IF NOT EXISTS idx_tools_ts ON tool_calls(ts_ms);
+         CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts_ms);
+         CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_ms);
+         CREATE INDEX IF NOT EXISTS idx_compactions_session ON compactions(session_id);
+         CREATE INDEX IF NOT EXISTS idx_errors_session ON harness_errors(session_id);",
     )?;
     conn.execute_batch(QUOTA_SCHEMA)?;
     conn.execute_batch(LIVE_SCHEMA)?;
@@ -1086,6 +1091,25 @@ fn ingest_quota_snapshot(conn: &Connection, raw: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_window_and_session_queries_use_indexes() {
+        let dir = std::env::temp_dir().join(format!("traka-indexes-{}", std::process::id()));
+        let conn = open_db(&dir.join("trace.db")).unwrap();
+        for sql in [
+            "SELECT COUNT(*) FROM tool_calls WHERE ts_ms BETWEEN 1 AND 2",
+            "SELECT SUM(input_tok) FROM turns WHERE ts_ms BETWEEN 1 AND 2",
+            "SELECT COUNT(*) FROM sessions WHERE started_ms >= 1 AND started_ms < 2",
+            "DELETE FROM compactions WHERE session_id = 'x'",
+            "DELETE FROM harness_errors WHERE session_id = 'x'",
+        ] {
+            let plan: Vec<String> = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap()
+                .query_map([], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+            assert!(plan.iter().any(|p| p.starts_with("SEARCH")), "{sql}: {plan:?}");
+        }
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn quota_cache_records_fresh_windows_and_retries_failed_snapshots() {
