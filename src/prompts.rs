@@ -667,9 +667,14 @@ fn scrub_kv_secrets(s: &str) -> (String, bool) {
             let sep = from + rel;
             from = sep + 1;
             if let Some((start, end)) = secret_value(line, sep, SUFFIXES) {
-                out.push_str(&line[copied..start]);
-                out.push_str("[REDACTED]");
-                (copied, from) = (end, end);
+                // A value that ends in the next key (`t=ghp_….y,password: x`) must not hide that key's value: check the
+                // last separator inside the value as well. Linear: each value is searched at most twice.
+                if start >= copied {
+                    out.push_str(&line[copied..start]);
+                    out.push_str("[REDACTED]");
+                }
+                copied = copied.max(end);
+                from = line[start..end].rfind(['=', ':']).map_or(end, |p| start + p);
                 redacted = true;
             }
         }
@@ -708,7 +713,8 @@ fn scrub_cli_user(s: &str) -> (String, bool) {
                 from = end;
                 let Some(colon) = line[at..end].find(':') else { continue };
                 let pass = &line[at + colon + 1..end];
-                if pass.is_empty() || pass.starts_with("[REDACTED") || pass.parse::<f64>().is_ok() {
+                // A value that starts with a marker is hidden whole too: an earlier pass may have hidden only its start.
+                if pass.is_empty() || pass.parse::<f64>().is_ok() {
                     continue;
                 }
                 out.push_str(&line[copied..at + colon + 1]);
@@ -770,7 +776,8 @@ fn scrub_cli_flags(s: &str) -> (String, bool) {
             if matches!(base, "ssh" | "scp" | "sftp" | "rsync") || matches!(t, "&&" | "||" | "|" | ";") {
                 (mysql, pass_arg) = (false, false);
             }
-            // `(value range, the position alone says it is a password)`.
+            // `(value range, the position alone says it is a password)`; `ext` is a quoted value that runs past the word.
+            let mut ext = None;
             let value = if LONG.contains(&t) {
                 words.get(n + 1).map(|&v| inner(v))
             } else if let Some(f) = t.split_once('=').map(|(f, _)| f).filter(|f| LONG.contains(f)) {
@@ -789,7 +796,9 @@ fn scrub_cli_flags(s: &str) -> (String, bool) {
                             && (c + 1 == line.len()
                                 || line[c + 1..].starts_with(|ch: char| ch.is_whitespace() || matches!(ch, '`' | ')' | ';' | '|' | '&' | '"' | '\'')))
                     });
-                Some(close.map_or_else(|| inner((v, w.1)), |c| ((v + 1, c), false)))
+                // An extra hit: the word keeps its own check, so `--token="/Secret12 x"` stays hidden as it was before.
+                ext = close.map(|c| ((v + 1, c), false));
+                Some(inner((v, w.1)))
             } else if pass_arg && t == "-p" {
                 words.get(n + 1).map(|&v| (inner(v).0, true))
             } else if (mysql || pass_arg) && t.len() > 2 && t.starts_with("-p") && !t.starts_with("--") {
@@ -797,23 +806,24 @@ fn scrub_cli_flags(s: &str) -> (String, bool) {
             } else {
                 None
             };
-            let Some(((a, b), explicit)) = value else { continue };
-            let v = &line[a..b];
-            if glued_marker(v) {
-                hits.push((a, b));
-                continue;
-            }
-            if v.is_empty() || v.starts_with(['-', '$', '<', '[', '{', '(', '/', '~', '.', '\\']) || v.contains("[REDACTED") {
-                continue;
-            }
-            // After `--token` an unquoted word must look like a credential (a digit, a symbol or mixed case),
-            // so prose such as `--token explicitly` stays; a quoted value or one after `-p` is taken as it is.
-            let has = |f: fn(&u8) -> bool| v.bytes().any(|b| f(&b));
-            let looks = v.len() >= 6
-                && (has(u8::is_ascii_digit) || v.bytes().any(|b| b"!@#%^&*+=?".contains(&b)) || (has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase)));
-            let num = v.trim_end_matches([',', ';', '.', ')', '"', '\'']).parse::<f64>().is_ok();
-            if explicit || (looks && !num && !matches!(v, "true" | "false")) {
-                hits.push((a, b));
+            for ((a, b), explicit) in value.into_iter().chain(ext) {
+                let v = &line[a..b];
+                if glued_marker(v) {
+                    hits.push((a, b));
+                    continue;
+                }
+                if v.is_empty() || v.starts_with(['-', '$', '<', '[', '{', '(', '/', '~', '.', '\\']) || v.contains("[REDACTED") {
+                    continue;
+                }
+                // After `--token` an unquoted word must look like a credential (a digit, a symbol or mixed case),
+                // so prose such as `--token explicitly` stays; a quoted value or one after `-p` is taken as it is.
+                let has = |f: fn(&u8) -> bool| v.bytes().any(|b| f(&b));
+                let looks = v.len() >= 6
+                    && (has(u8::is_ascii_digit) || v.bytes().any(|b| b"!@#%^&*+=?".contains(&b)) || (has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase)));
+                let num = v.trim_end_matches([',', ';', '.', ')', '"', '\'']).parse::<f64>().is_ok();
+                if explicit || (looks && !num && !matches!(v, "true" | "false")) {
+                    hits.push((a, b));
+                }
             }
         }
         let mut copied = 0;
@@ -2137,6 +2147,21 @@ mod tests {
     }
 
     #[test]
+    fn curl_user_hides_the_rest_of_a_password_after_a_token() {
+        // Fake values built here; none is a real credential.
+        let sid = format!("SK{}", "0f1e2d3c".repeat(4));
+        let akid = format!("AKIA{}", "Q7X9Z1B8".repeat(2));
+        for (input, leak) in [
+            (format!("curl -u user:{sid}&Hunter2 https://x"), "Hunter2"),
+            (format!("curl --user \"user:{akid}:tail99x\" https://x"), "tail99x"),
+        ] {
+            let (clean, red) = scrub_secrets(&input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+        assert_eq!(scrub_secrets(&format!("curl -u {sid}:Zx9kQ2mL7vB https://x")).0, "curl -u [REDACTED]:[REDACTED] https://x");
+    }
+
+    #[test]
     fn cleans_injected_tags_and_preserves_slash_commands() {
         assert_eq!(clean_prompt("<system-reminder>hi</system-reminder> fix tests"), "fix tests");
         assert_eq!(clean_prompt("<command-name>/mentor</command-name><command-args>30d</command-args>"), "/mentor 30d");
@@ -2237,6 +2262,28 @@ mod tests {
     }
 
     #[test]
+    fn a_value_hidden_whole_does_not_hide_the_next_keys_value() {
+        // Fake values built here; none is a real credential.
+        let sid = format!("SK{}", "0f1e2d3c".repeat(4));
+        for (input, leak) in [
+            (format!("{{token:{sid}.y,password: hunter22}}"), "hunter22"),
+            (format!("token={sid}.x\"Authorization: Bearer Zx9kQ2mL7vB"), "Zx9kQ2mL7vB"),
+            (format!("api_key=abc.{sid}.x;password: \"two words9\""), "words9"),
+            ("token=plain.value99,password: hunter22".to_string(), "hunter22"),
+        ] {
+            let (clean, red) = scrub_secrets(&input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+        for unit in ["password=", "password=x1,password: ", "token=a:"] {
+            let big = unit.repeat(100_000 / unit.len());
+            let start = std::time::Instant::now();
+            scrub_secrets(&big);
+            let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
+            assert!(start.elapsed().as_millis() < limit, "{unit:?} took {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
     fn scrubs_values_after_a_tab_separated_yaml_tag() {
         for (input, leak) in [("password: &pw\thunter22", "hunter22"), ("db_password:\t&pw\tS3cr3t!x", "S3cr3t!x"), ("password: !!str\thunter22", "hunter22")] {
             let (clean, red) = scrub_secrets(input);
@@ -2286,6 +2333,20 @@ mod tests {
             let took = start.elapsed();
             let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
             assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_flag_value_keeps_the_check_on_its_first_word() {
+        // Fake value built here; not a real credential.
+        let sid = format!("SK{}", "0f1e2d3c".repeat(4));
+        for (input, leak) in [
+            ("tool --token=\"/Secret12 x\" -v".to_string(), "Secret12"),
+            ("sh(\"tool --token='~Pa55word '\");".to_string(), "Pa55word"),
+            (format!("tool --token=\"Hunter {sid}\" -v"), "Hunter"),
+        ] {
+            let (clean, red) = scrub_secrets(&input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
         }
     }
 
