@@ -697,8 +697,11 @@ fn scrub_cli_user(s: &str) -> (String, bool) {
         let curl = line.contains("curl") || curl_cont;
         curl_cont = curl && line.trim_end().ends_with('\\');
         let flags: &[&str] = if curl { &[" --user=", " --user ", " -u"] } else { &[" --user=", " --user "] };
+        // Every flag is searched from the line start and the hits are applied in order, so a later `--user` hit cannot
+        // move the copy point past an earlier `-u` that was not checked yet.
+        let mut hits = Vec::new();
         for flag in flags {
-            let mut from = copied;
+            let mut from = 0;
             while let Some(rel) = line[from..].find(flag) {
                 let mut at = from + rel + flag.len();
                 // `-u admin:pw` and `-uadmin:pw`.
@@ -717,11 +720,20 @@ fn scrub_cli_user(s: &str) -> (String, bool) {
                 if pass.is_empty() || pass.parse::<f64>().is_ok() {
                     continue;
                 }
-                out.push_str(&line[copied..at + colon + 1]);
-                out.push_str("[REDACTED]");
-                copied = end;
-                redacted = true;
+                hits.push((at + colon + 1, end));
             }
+        }
+        hits.sort_unstable();
+        for (a, b) in hits {
+            // Overlapping hits (a `-u` inside a quoted `--user` value) extend the hidden range.
+            if a < copied {
+                copied = copied.max(b);
+                continue;
+            }
+            out.push_str(&line[copied..a]);
+            out.push_str("[REDACTED]");
+            copied = b;
+            redacted = true;
         }
         out.push_str(&line[copied..]);
     }
@@ -2159,6 +2171,21 @@ mod tests {
             assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
         }
         assert_eq!(scrub_secrets(&format!("curl -u {sid}:Zx9kQ2mL7vB https://x")).0, "curl -u [REDACTED]:[REDACTED] https://x");
+    }
+
+    #[test]
+    fn curl_user_checks_every_flag_on_a_line() {
+        // Fake value built here; not a real credential.
+        let pat = format!("ghp_{}", "Ab3".repeat(12));
+        for input in [
+            format!("curl -u admin:hunter22 https://a && curl --user \"bot:{pat}\" https://b"),
+            format!("curl -u admin:hunter22 https://a && curl --user=bot:{pat}&x https://b"),
+            "curl -u admin:hunter22 https://a && curl --user bot:pw2xyz https://b".to_string(),
+        ] {
+            let (clean, red) = scrub_secrets(&input);
+            assert!(red && !clean.contains("hunter22"), "{input:?} leaked: {clean}");
+        }
+        assert_eq!(scrub_secrets("curl -u a:b1 -u c:d2 --user e:f3").0, "curl -u a:[REDACTED] -u c:[REDACTED] --user e:[REDACTED]");
     }
 
     #[test]
