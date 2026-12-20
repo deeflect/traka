@@ -403,6 +403,38 @@ fn is_tok_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
 }
 
+/// The last run of token bytes seen after an `eyJ`, with the dots in it. Every `eyJ` inside one run
+/// shares it, so a long `eyJ-eyJ-…` is read once instead of once per `eyJ`.
+#[derive(Default)]
+struct TokRun {
+    start: usize,
+    end: usize,
+    dots: Vec<usize>,
+}
+
+impl TokRun {
+    /// End of the JWT starting at `i` (three dot-separated parts of 10+ bytes, 36+ in all), if there is one.
+    fn jwt_end(&mut self, bytes: &[u8], i: usize) -> Option<usize> {
+        let from = i + 3;
+        if !(self.start <= from && from <= self.end) {
+            self.start = from;
+            self.end = from;
+            self.dots.clear();
+            while self.end < bytes.len() && is_tok_byte(bytes[self.end]) {
+                if bytes[self.end] == b'.' {
+                    self.dots.push(self.end);
+                }
+                self.end += 1;
+            }
+        }
+        let dots = &self.dots[self.dots.partition_point(|&d| d < i)..];
+        match dots {
+            &[a, b] if self.end - i >= 36 && a - i >= 10 && b - a > 10 && self.end - b > 10 => Some(self.end),
+            _ => None,
+        }
+    }
+}
+
 fn scrub_tokens(s: &str) -> (String, bool) {
     // (prefix, min total length, token is one alphanumeric run; non-AWS ones also need a digit).
     // The strict body keeps identifiers like `npm_package_version` or `hf_hub_download` intact.
@@ -457,6 +489,7 @@ fn scrub_tokens(s: &str) -> (String, bool) {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     let mut redacted = false;
+    let mut jwt_run = TokRun::default();
     while i < bytes.len() {
         let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         let mut matched_end = None;
@@ -464,15 +497,20 @@ fn scrub_tokens(s: &str) -> (String, bool) {
             for &(pref, min_len, alnum_body) in PREFIXES {
                 // `key-eyJ…`: a letters-only body would stop at the JWT's first dot, so let `eyJ` take the whole token.
                 if bytes[i..].starts_with(pref.as_bytes()) && !(alnum_body && s[i + pref.len()..].starts_with("eyJ")) {
+                    if pref == "eyJ" {
+                        if let Some(end) = jwt_run.jwt_end(bytes, i) {
+                            matched_end = Some(end);
+                            break;
+                        }
+                        continue;
+                    }
                     let mut j = i + pref.len();
                     let in_tok = |b: u8| if alnum_body { b.is_ascii_alphanumeric() } else { is_tok_byte(b) };
                     while j < bytes.len() && in_tok(bytes[j]) {
                         j += 1;
                     }
                     let tok = &s[i..j];
-                    let ok = if pref == "eyJ" {
-                        tok.len() >= min_len && tok.matches('.').count() == 2 && tok.split('.').all(|seg| seg.len() >= 10)
-                    } else if pref == "AKIA" || pref == "ASIA" {
+                    let ok = if pref == "AKIA" || pref == "ASIA" {
                         tok.len() == 20
                             // Base32 after the prefix, as AWS issues them, so `...2026Q4REPORT...` order ids stay.
                             && tok[4..].bytes().all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(&c))
@@ -1989,5 +2027,26 @@ mod tests {
         assert!(is_real_prompt("/mentor 30d"));
         assert!(is_agent_spawned("You are worker 1. Fix X"));
         assert!(!is_agent_spawned("fix the login bug?"));
+    }
+
+    #[test]
+    fn jwt_scan_is_linear_and_keeps_its_shape_rules() {
+        let seg = "a".repeat(12);
+        let jwt = format!("eyJ{seg}.{seg}.{seg}");
+        assert_eq!(scrub_secrets(&format!("x {jwt} y")).0, "x [REDACTED] y");
+        // Too few or too many dots, or a segment under 10 bytes, is not a JWT.
+        for not in [format!("eyJ{seg}.{seg}{seg}"), format!("{jwt}.{seg}"), format!("eyJ{seg}.short.{seg}")] {
+            assert_eq!(scrub_secrets(&not).0, not);
+        }
+        // A long run of `eyJ-` has no JWT in it and used to be rescanned from every `eyJ`.
+        for unit in ["eyJ-", "eyJ.", "eyJ.eyJ-"] {
+            let big = unit.repeat(100_000 / unit.len());
+            let start = std::time::Instant::now();
+            let (out, red) = scrub_secrets(&big);
+            let took = start.elapsed();
+            assert!(!red && out == big, "{unit:?} changed");
+            let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
+            assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
+        }
     }
 }
