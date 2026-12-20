@@ -409,6 +409,8 @@ fn is_tok_byte(b: u8) -> bool {
 struct TokRun {
     start: usize,
     end: usize,
+    /// `end` without trailing dots, so a JWT that ends a sentence (`…sig.`) still has three parts.
+    trimmed: usize,
     dots: Vec<usize>,
 }
 
@@ -426,10 +428,15 @@ impl TokRun {
                 }
                 self.end += 1;
             }
+            self.trimmed = self.end;
+            while self.trimmed > self.start && bytes[self.trimmed - 1] == b'.' {
+                self.trimmed -= 1;
+            }
         }
-        let dots = &self.dots[self.dots.partition_point(|&d| d < i)..];
+        let end = self.trimmed;
+        let dots = &self.dots[self.dots.partition_point(|&d| d < i)..self.dots.partition_point(|&d| d < end)];
         match dots {
-            &[a, b] if self.end - i >= 36 && a - i >= 10 && b - a > 10 && self.end - b > 10 => Some(self.end),
+            &[a, b] if end - i >= 36 && a - i >= 10 && b - a > 10 && end - b > 10 => Some(end),
             _ => None,
         }
     }
@@ -2037,6 +2044,10 @@ mod tests {
         // Too few or too many dots, or a segment under 10 bytes, is not a JWT.
         for not in [format!("eyJ{seg}.{seg}{seg}"), format!("{jwt}.{seg}"), format!("eyJ{seg}.short.{seg}")] {
             assert_eq!(scrub_secrets(&not).0, not);
+        }
+        // A JWT that ends a sentence keeps its full stop and is still redacted.
+        for (text, want) in [(format!("token {jwt}."), "token [REDACTED]."), (format!("use {jwt}..."), "use [REDACTED]..."), (format!("url?t={jwt}.\n"), "url?t=[REDACTED].\n")] {
+            assert_eq!(scrub_secrets(&text).0, want);
         }
         // A long run of `eyJ-` has no JWT in it and used to be rescanned from every `eyJ`.
         for unit in ["eyJ-", "eyJ.", "eyJ.eyJ-"] {
