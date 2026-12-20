@@ -524,49 +524,48 @@ fn scrub_kv_secrets(s: &str) -> (String, bool) {
         if idx > 0 {
             out.push('\n');
         }
-        if let Some((prefix, val)) = split_secret_kv(line, SUFFIXES) {
-            out.push_str(prefix);
-            out.push_str("[REDACTED]");
-            // Preserve trailing quote or comment delimiter if any was after token.
-            let trimmed = val.trim_start_matches(['"', '\'']);
-            let tok_len = trimmed.bytes().take_while(|&b| is_tok_byte(b)).count();
-            let rest = &trimmed[tok_len..];
-            out.push_str(rest);
-            redacted = true;
-        } else {
-            out.push_str(line);
+        // Check every `=`/`:` so a later pair on the line (`A=1 B_KEY=...`, JSON objects) is not missed.
+        let (mut copied, mut from) = (0, 0);
+        while let Some(rel) = line[from..].find(['=', ':']) {
+            let sep = from + rel;
+            from = sep + 1;
+            if let Some((start, end)) = secret_value(line, sep, SUFFIXES) {
+                out.push_str(&line[copied..start]);
+                out.push_str("[REDACTED]");
+                (copied, from) = (end, end);
+                redacted = true;
+            }
         }
+        out.push_str(&line[copied..]);
     }
     (out, redacted)
 }
 
-fn split_secret_kv<'a>(line: &'a str, suffixes: &[&str]) -> Option<(&'a str, &'a str)> {
-    let sep_pos = line.find('=').or_else(|| line.find(':'))?;
-    let left = line[..sep_pos].trim();
-    let key = left.split_whitespace().last()?.trim_matches(['"', '\'', '`']);
+/// Byte range of the value after `sep` when the key just before it names a secret.
+fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usize)> {
+    let left = line[..sep].trim_end().trim_end_matches(['"', '\'', '`']);
+    let key = &left[left.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).len()..];
     let upper = key.to_ascii_uppercase();
     if !suffixes.iter().any(|s| upper.ends_with(s)) {
         return None;
     }
-    let after_sep = &line[sep_pos + 1..];
-    let ws = after_sep.len() - after_sep.trim_start().len();
-    let val = &after_sep[ws..];
-    let unquoted = val.trim_start_matches(['"', '\'']);
-    if unquoted.is_empty()
-        || unquoted.starts_with('[')
-        || unquoted.starts_with('<')
-        || unquoted.starts_with('$')
-        || unquoted.starts_with("your_")
-        || unquoted.starts_with("YOUR_")
+    let val = line[sep + 1..].trim_start();
+    let at = line.len() - val.len();
+    // A quoted value runs to its closing quote, so `!@#` and spaces in passwords stay covered.
+    let (at, val) = match val.chars().next() {
+        Some(q @ ('"' | '\'')) => (at + 1, val[1..].split(q).next().unwrap_or_default()),
+        _ => (at, val.split(char::is_whitespace).next().unwrap_or_default()),
+    };
+    if val.len() < 12
+        || val.starts_with('[')
+        || val.starts_with('<')
+        || val.starts_with('$')
+        || val.starts_with("your_")
+        || val.starts_with("YOUR_")
     {
         return None;
     }
-    let tok_len = unquoted.bytes().take_while(|&b| is_tok_byte(b)).count();
-    if tok_len < 12 {
-        return None;
-    }
-    let quote_prefix = val.len() - unquoted.len();
-    Some((&line[..sep_pos + 1 + ws + quote_prefix], unquoted))
+    Some((at, at + val.len()))
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -1315,6 +1314,19 @@ mod tests {
         let (utf8_out, utf8_red) = scrub_secrets("123456—≈≤ test 🚀 bearer short");
         assert!(!utf8_red);
         assert_eq!(utf8_out, "123456—≈≤ test 🚀 bearer short");
+    }
+
+    #[test]
+    fn scrubs_every_secret_pair_and_whole_quoted_values() {
+        let sample = "export DEBUG=1 OPENAI_API_KEY=fakeval_aaaa1111bbbb\n\
+                      {\"env\":\"prod\",\"api_key\":\"fakeval_cccc2222dddd\"}\n\
+                      DB_PASSWORD=\"fakepw_3333!@#tailpart\" # local";
+        let (clean, red) = scrub_secrets(sample);
+        assert!(red);
+        for leak in ["fakeval_aaaa1111bbbb", "fakeval_cccc2222dddd", "fakepw_3333", "tailpart"] {
+            assert!(!clean.contains(leak), "{leak} leaked: {clean}");
+        }
+        assert!(clean.contains("DEBUG=1") && clean.contains("\"env\":\"prod\"") && clean.ends_with("\" # local"));
     }
 
     #[test]
