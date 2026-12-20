@@ -180,14 +180,12 @@ fn chunks(dir: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
 }
 
 /// Delete up to `limit` T3 events older than 90 days, the `live_events` retention, in one short statement.
-/// Old turn and tool traces of a session with a trace inside the window stay, since a rebuild reads them all.
+/// Turn and tool traces are never pruned: reopening a thread rebuilds its turns, tokens and cost from all of them.
 pub fn prune(conn: &Connection, now_ms: i64, limit: u32) -> rusqlite::Result<usize> {
     conn.execute(
         "DELETE FROM t3_events WHERE id IN (
-             SELECT id FROM t3_events e WHERE ts_ms < ?1
-               AND NOT (event IN ('provider.turn.trace', 'provider.tool.trace') AND EXISTS (
-                   SELECT 1 FROM t3_events n WHERE n.harness = e.harness AND n.session_id = e.session_id
-                     AND n.event IN ('provider.turn.trace', 'provider.tool.trace') AND n.ts_ms >= ?1))
+             SELECT id FROM t3_events WHERE ts_ms < ?1
+               AND event NOT IN ('provider.turn.trace', 'provider.tool.trace')
              LIMIT ?2)",
         params![now_ms - 90 * 86_400_000, limit],
     )
@@ -752,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_drops_old_events_in_bounded_batches_and_keeps_live_session_traces() {
+    fn prune_drops_old_events_in_bounded_batches_and_keeps_every_trace() {
         let dir = std::env::temp_dir().join(format!("traka-prune-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let db = open_db(&dir.join("trace.db")).unwrap();
@@ -763,18 +761,49 @@ mod tests {
             params![ts, event, sid]).unwrap();
         for _ in 0..3 { add(now - 100 * day, "mcp.delegated_task.finished", None); }
         add(now - 31 * day, "mcp.delegated_task.finished", None);
-        // Old trace of a session still active: a later rebuild needs it.
+        // Old traces stay whether or not the session is still active: a later rebuild needs them.
         add(now - 100 * day, "provider.turn.trace", Some("live"));
         add(now - day, "provider.turn.trace", Some("live"));
         add(now - 100 * day, "provider.turn.trace", Some("gone"));
         let count = || db.query_row("SELECT count(*) FROM t3_events", [], |r| r.get::<_, i64>(0)).unwrap();
 
         assert_eq!(prune(&db, now, 2).unwrap(), 2);
-        assert_eq!(prune(&db, now, 2).unwrap(), 2);
+        assert_eq!(prune(&db, now, 2).unwrap(), 1);
         assert_eq!(prune(&db, now, 2).unwrap(), 0);
-        assert_eq!(count(), 3);
+        assert_eq!(count(), 4);
         assert_eq!(db.query_row("SELECT count(*) FROM t3_events WHERE ts_ms < ?1", [now - 90 * day],
-            |r| r.get::<_, i64>(0)).unwrap(), 1, "only the live session's old trace survives");
+            |r| r.get::<_, i64>(0)).unwrap(), 2, "old traces of live and idle sessions both survive");
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reviving_a_thread_after_the_prune_window_keeps_its_old_turns_and_tokens() {
+        let dir = std::env::temp_dir().join(format!("traka-revive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("t3-events.ndjson");
+        let mut db = open_db(&dir.join("trace.db")).unwrap();
+        let turn = |ts: &str, id: &str, input: u64| serde_json::json!({
+            "ts": ts, "event": "provider.turn.trace",
+            "properties": { "driver": "grok", "providerThreadId": "thread-old", "providerTurnId": id, "status": "completed",
+                "model": "grok-4.7", "startedAt": ts, "completedAt": ts, "turnTokenUsage": { "inputTokens": input, "outputTokens": 10 } }
+        }).to_string() + "\n";
+        let totals = |db: &Connection| db.query_row(
+            "SELECT count(*), sum(input_tok) FROM turns WHERE session_id = 't3:grok:thread-old'", [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))).unwrap();
+
+        fs::write(&log, turn("2026-11-30T18:00:00.000Z", "turn-1", 5_000)).unwrap();
+        ingest_path(&mut db, &log, false, None).unwrap();
+        assert_eq!(totals(&db), (1, Some(5_000)));
+
+        // 100 idle days later the prune runs, then the thread is reopened.
+        let later = "2027-03-10T00:00:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        while prune(&db, later, 5_000).unwrap() > 0 {}
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut f, turn("2027-03-10T00:00:00.000Z", "turn-2", 7_000).as_bytes()).unwrap();
+        ingest_path(&mut db, &log, false, None).unwrap();
+        assert_eq!(totals(&db), (2, Some(12_000)), "the old turn and its tokens must survive the rebuild");
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }
