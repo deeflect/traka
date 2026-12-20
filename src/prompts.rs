@@ -573,17 +573,22 @@ fn scrub_kv_secrets(s: &str) -> (String, bool) {
 fn scrub_cli_user(s: &str) -> (String, bool) {
     let mut out = String::with_capacity(s.len());
     let mut redacted = false;
+    let mut curl_cont = false;
     for (idx, line) in s.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         let mut copied = 0;
-        // `-u` only after `curl`, so `docker run -u 1000:1000` and `sort -u a:b` stay.
-        let flags: &[&str] = if line.contains("curl") { &[" --user=", " --user ", " -u "] } else { &[" --user=", " --user "] };
+        // `-u` only on a `curl` line or its `\` continuation, so `docker run -u 1000:1000` and `sort -u a:b` stay.
+        let curl = line.contains("curl") || curl_cont;
+        curl_cont = curl && line.trim_end().ends_with('\\');
+        let flags: &[&str] = if curl { &[" --user=", " --user ", " -u"] } else { &[" --user=", " --user "] };
         for flag in flags {
             let mut from = copied;
             while let Some(rel) = line[from..].find(flag) {
                 let mut at = from + rel + flag.len();
+                // `-u admin:pw` and `-uadmin:pw`.
+                at += line[at..].len() - line[at..].trim_start().len();
                 let quote = line[at..].chars().next().filter(|c| matches!(c, '"' | '\''));
                 at += quote.map_or(0, |q| q.len_utf8());
                 let end = at + match quote {
@@ -644,17 +649,43 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
     // A quoted value runs to its closing quote, so `!@#` and spaces in passwords stay covered.
     let (at, val) = match val.chars().next() {
         Some(q @ ('"' | '\'')) => (at + 1, val[1..].split(q).next().unwrap_or_default()),
-        // `Authorization: Basic abc123` keeps its scheme word and redacts what follows.
+        // `Authorization: Basic abc123` (or `Bot`, `ApiKey`, `SSWS`) keeps its scheme word and redacts what follows.
         _ if upper.ends_with("AUTHORIZATION")
-            && val.split_once(' ').is_some_and(|(w, _)| ["basic", "bearer", "token", "digest"].contains(&w.to_ascii_lowercase().as_str())) =>
+            && val.split_once(' ').is_some_and(|(w, _)| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphabetic())) =>
         {
             let rest = val.split_once(' ').map_or("", |(_, r)| r).trim_start();
             (line.len() - rest.len(), rest.split(char::is_whitespace).next().unwrap_or_default())
         }
-        _ => (at, val.split(char::is_whitespace).next().unwrap_or_default()),
+        _ => {
+            let mut end = at + val.split(char::is_whitespace).next().unwrap_or_default().len();
+            // `Cookie: theme=dark; sid=…` is a list: cover every pair, not only the first.
+            while upper == "COOKIE" && line[..end].ends_with(';') {
+                let rest = line[end..].trim_start();
+                let next = rest.split(char::is_whitespace).next().unwrap_or_default().trim_end_matches(['"', '\'']);
+                if !next.contains('=') {
+                    break;
+                }
+                end = line.len() - rest.len() + next.len();
+            }
+            (at, &line[at..end])
+        }
     };
     let bare = val.trim_end_matches([',', ';', '}', ']', ')']);
     if bare.parse::<f64>().is_ok() || matches!(bare, "true" | "false") || val.contains("[REDACTED") {
+        return None;
+    }
+    let env_style = !key.bytes().any(|b| b.is_ascii_lowercase());
+    // A bare lower/mixed-case name followed by unquoted code (`token: Option<String>`, `password: req.body.pw`)
+    // is a type or expression, not a credential. Env-style and `*_PASSWORD`-style keys are not loosened.
+    let quoted = line[..at].ends_with(['"', '\'']);
+    // A raw `Authorization` token can be all letters, so there only calls, generics and indexing count as code.
+    let code = looks_like_code(bare) && (!upper.ends_with("AUTHORIZATION") || bare.contains(['(', '<', '[']));
+    if code && !quoted && !env_style && SECRET_NAMES.contains(&upper.as_str()) && !suffixes.iter().any(|s| upper.ends_with(s)) {
+        return None;
+    }
+    // A real `Set-Cookie` starts with the cookie, never an attribute (`Set-Cookie: SameSite=None` is prose).
+    const COOKIE_ATTRS: &[&str] = &["path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "partitioned", "priority"];
+    if upper == "SET_COOKIE" && COOKIE_ATTRS.contains(&bare.split(['=', ';']).next().unwrap_or_default().to_ascii_lowercase().as_str()) {
         return None;
     }
     // Short values (6-11 bytes) count only with a digit or symbol and a key that names a secret,
@@ -662,7 +693,7 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
     // shortcut: a short all-letter password is missed, add a dictionary check if that shows up.
     let short_secret = val.len() >= 6
         && val.bytes().any(|b| b.is_ascii_digit() || b"!@#%^&*+/=?~".contains(&b))
-        && names_secret(&upper, !key.bytes().any(|b| b.is_ascii_lowercase()));
+        && names_secret(&upper, env_style);
     if (val.len() < 12 && !short_secret)
         || val.starts_with('[')
         || val.starts_with('<')
@@ -673,6 +704,17 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
         return None;
     }
     Some((at, at + val.len()))
+}
+
+/// `a.b.c`, `hashedPassword`, `String!`, `!vault`, or a path followed by `(`, `<` or `[`: letters, `_` and `.` only, no digit.
+fn looks_like_code(v: &str) -> bool {
+    let v = v.strip_prefix('!').unwrap_or(v);
+    let (path, rest) = v.split_at(v.find(|c: char| !(c.is_ascii_alphabetic() || matches!(c, '_' | '.'))).unwrap_or(v.len()));
+    !path.is_empty()
+        && !path.starts_with('.')
+        && !path.ends_with('.')
+        && !path.contains("..")
+        && (rest.is_empty() || rest == "!" || rest.starts_with(['(', '<', '[']))
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -1558,6 +1600,75 @@ mod tests {
         ] {
             let (clean, red) = scrub_secrets(input);
             assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+    }
+
+    #[test]
+    fn keeps_code_under_bare_secret_names() {
+        // Dec 20 branch review finding 2: ordinary code that the bare names redacted for good.
+        for keep in [
+            "  password: z.string().min(8),",
+            "  token: Option<String>,",
+            "  pub password: Option<SecretString>,",
+            "  token: Record<string, string>;",
+            "  token: process.env.GITHUB_TOKEN,",
+            "  token: ctx.session.user.accessToken,",
+            "  password: req.body.password,",
+            "  password: String!",
+            "  token: String!",
+            "  secret: Annotated[str, Field(min_length=8)]",
+            "Set-Cookie: SameSite=None; Secure",
+            "  'Authorization': getAuthorizationHeader(user),",
+            "  password: hashedPassword,",
+            "  secret: config.jwtSecret,",
+            "  token: crypto.randomUUID(),",
+            "password: !vault |",
+            "  cookie: cookieHeaderFromJar,",
+            "  token: jwt.sign(payload, SECRET),",
+        ] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
+        }
+        // Quoted, env-style, suffixed, digit-bearing or symbol-bearing values stay redacted.
+        for (input, leak) in [
+            ("password: 'hashedPassword'", "hashedPassword"),
+            ("token: \"process.env.TOKEN\"", "process.env.TOKEN"),
+            ("PASSWORD=hashedPassword", "hashedPassword"),
+            ("TOKEN=config.jwtSecretValue", "config.jwtSecretValue"),
+            ("db_password: hashedPassword", "hashedPassword"),
+            ("password: hunter22", "hunter22"),
+            ("password: hunter22!", "hunter22!"),
+            ("secret: a1.b2.c3d4e5", "a1.b2.c3d4e5"),
+            ("password: P@ss(w0rd", "P@ss(w0rd"),
+            ("authorization: abcdefghijklmnop", "abcdefghijklmnop"),
+        ] {
+            let (clean, red) = scrub_secrets(input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+    }
+
+    #[test]
+    fn scrubs_curl_continuations_cookie_lists_and_any_auth_scheme() {
+        for (input, leak) in [
+            ("curl -X POST https://x.test \\\n  -u admin:hunter22 \\\n  -d '{}'", "hunter22"),
+            ("curl -X POST https://x.test \\\n  -H 'a: b' \\\n  --user admin:hunter22", "hunter22"),
+            ("curl -uadmin:hunter22 https://x.test", "hunter22"),
+            ("Cookie: theme=dark; session_id=a8f9e2b1c4d7e6f5a3b2", "a8f9e2b1c4d7e6f5a3b2"),
+            ("curl -H \"Cookie: a=b; sid=Xy7k2q9\" https://x.test", "Xy7k2q9"),
+            (concat!("Authorization: Bot ", "MTk4NjIyNDgzNDcxOTI1MjQ4", ".Cl2FMQ.", "ZnCjm1XVW7vRze4b7Cq4se7kKWs"), "MTk4NjIyNDgzNDcxOTI1MjQ4"),
+            ("Authorization: ApiKey a1b2c3d4e5f6a7b8", "a1b2c3d4e5f6a7b8"),
+            ("Authorization: SSWS 00QCjAl4MlV-WPXM-ABCDEFGHIJKLMNOP", "00QCjAl4MlV"),
+        ] {
+            let (clean, red) = scrub_secrets(input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+        assert_eq!(
+            scrub_secrets("curl -X POST https://x.test \\\n  -d '{}'\ndocker run -u 1000:1000 image\nsort -u a:b"),
+            ("curl -X POST https://x.test \\\n  -d '{}'\ndocker run -u 1000:1000 image\nsort -u a:b".to_string(), false)
+        );
+        assert_eq!(scrub_secrets("Cookie: a=b; c=d").0, "Cookie: [REDACTED]");
+        assert_eq!(scrub_secrets("Authorization: Bot abcdefghij123456").0, "Authorization: Bot [REDACTED]");
+        for keep in ["authorization: required", "Authorization: the user must log in", "  headers: { authorization: authHeader },"] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
         }
     }
 
