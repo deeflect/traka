@@ -179,6 +179,20 @@ fn chunks(dir: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
     Ok(chunks)
 }
 
+/// Delete up to `limit` T3 events older than 90 days, the `live_events` retention, in one short statement.
+/// Old turn and tool traces of a session with a trace inside the window stay, since a rebuild reads them all.
+pub fn prune(conn: &Connection, now_ms: i64, limit: u32) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM t3_events WHERE id IN (
+             SELECT id FROM t3_events e WHERE ts_ms < ?1
+               AND NOT (event IN ('provider.turn.trace', 'provider.tool.trace') AND EXISTS (
+                   SELECT 1 FROM t3_events n WHERE n.harness = e.harness AND n.session_id = e.session_id
+                     AND n.event IN ('provider.turn.trace', 'provider.tool.trace') AND n.ts_ms >= ?1))
+             LIMIT ?2)",
+        params![now_ms - 90 * 86_400_000, limit],
+    )
+}
+
 fn ingest_path(conn: &mut Connection, live: &Path, full: bool, limit: Option<u64>) -> ResultBox<T3IngestStats> {
     let parent = live.parent().ok_or("missing T3 log directory")?;
     let lock = match File::open(parent) {
@@ -734,6 +748,34 @@ mod tests {
         drop(db);
         check(&open_db(&path).unwrap());
         check(&open_db(&path).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prune_drops_old_events_in_bounded_batches_and_keeps_live_session_traces() {
+        let dir = std::env::temp_dir().join(format!("traka-prune-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = open_db(&dir.join("trace.db")).unwrap();
+        let day = 86_400_000i64;
+        let now = 1_000 * day;
+        let add = |ts: i64, event: &str, sid: Option<&str>| db.execute(
+            "INSERT INTO t3_events(ts_ms,event,harness,session_id) VALUES (?1,?2,'grok',?3)",
+            params![ts, event, sid]).unwrap();
+        for _ in 0..3 { add(now - 100 * day, "mcp.delegated_task.finished", None); }
+        add(now - 31 * day, "mcp.delegated_task.finished", None);
+        // Old trace of a session still active: a later rebuild needs it.
+        add(now - 100 * day, "provider.turn.trace", Some("live"));
+        add(now - day, "provider.turn.trace", Some("live"));
+        add(now - 100 * day, "provider.turn.trace", Some("gone"));
+        let count = || db.query_row("SELECT count(*) FROM t3_events", [], |r| r.get::<_, i64>(0)).unwrap();
+
+        assert_eq!(prune(&db, now, 2).unwrap(), 2);
+        assert_eq!(prune(&db, now, 2).unwrap(), 2);
+        assert_eq!(prune(&db, now, 2).unwrap(), 0);
+        assert_eq!(count(), 3);
+        assert_eq!(db.query_row("SELECT count(*) FROM t3_events WHERE ts_ms < ?1", [now - 90 * day],
+            |r| r.get::<_, i64>(0)).unwrap(), 1, "only the live session's old trace survives");
+        drop(db);
         fs::remove_dir_all(dir).unwrap();
     }
 

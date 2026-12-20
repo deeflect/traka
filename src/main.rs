@@ -297,6 +297,10 @@ fn cmd_sync(home: &Path, db_path: &Path, full: bool) -> Result<(), String> {
 
     let quota_added = ingest_quota_cache(&conn, home);
     let t3_stats = t3::ingest(&mut conn, home, full)?;
+    // One bounded delete per 15-minute sync keeps the write lock short; a backlog drains over a few runs.
+    if let Err(e) = t3::prune(&conn, Timestamp::now().as_millisecond(), 5_000) {
+        eprintln!("T3 prune: {e}");
+    }
     let (guards, compacts) = nope::ingest(&mut conn, home, full)?;
     let log_errs = codex::ingest_codex_logs(&conn, home);
     let db_bytes = std::fs::metadata(db_path).map_or(0, |m| m.len());
