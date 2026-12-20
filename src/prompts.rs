@@ -873,8 +873,12 @@ fn secret_value_from(line: &str, sep: usize, suffixes: &[&str], skip_tag: bool) 
     let upper = key.to_ascii_uppercase().replace('-', "_");
     // Paging cursors and limits named like tokens.
     const NOT_SECRET: &[&str] = &["NEXT_TOKEN", "PAGE_TOKEN", "CONTINUATION_TOKEN", "MAX_TOKEN"];
+    // `pass:` (YAML) and `pwd=` (connection strings, URLs) count only in that spelling, as the first key on the line or in a
+    // list: `pass` is also code and prose (`third pass: …`), `eof_action=pass:…` a filter, `PWD=/home/x` the working directory.
+    let weak = ((upper == "PASS" && line[sep..].starts_with(':')) || (upper == "PWD" && line[sep..].starts_with('=')))
+        && line[..left.len() - key.len()].trim_end_matches(['"', '\'']).trim_end().chars().next_back().is_none_or(|c| matches!(c, '{' | ',' | ';') || (upper == "PWD" && matches!(c, '&' | '?')));
     if NOT_SECRET.iter().any(|s| upper.ends_with(s))
-        || !(SECRET_NAMES.contains(&upper.as_str()) || suffixes.iter().any(|s| upper.ends_with(s)))
+        || !(weak || SECRET_NAMES.contains(&upper.as_str()) || suffixes.iter().any(|s| upper.ends_with(s)))
     {
         return None;
     }
@@ -916,6 +920,15 @@ fn secret_value_from(line: &str, sep: usize, suffixes: &[&str], skip_tag: bool) 
     // A raw `Authorization` token can be all letters, so there only calls, generics and indexing count as code.
     let more = !line[at + val.len()..].trim().is_empty();
     let code = looks_like_code(bare, more) && (!upper.ends_with("AUTHORIZATION") || bare.contains(['(', '<', '[']));
+    // Under a weak name only one word with a digit or symbol counts, never code, a pointer, a tuple, a path or an expansion.
+    if weak
+        && (code
+            || val.contains(char::is_whitespace)
+            || val.starts_with(['/', '~', '.', '$', '`', '-', '+', '{', '%', '*', '('])
+            || !val.bytes().any(|b| b.is_ascii_digit() || b"!@#%^&*+/=?~".contains(&b)))
+    {
+        return None;
+    }
     if code && !quoted && !env_style && SECRET_NAMES.contains(&upper.as_str()) && !suffixes.iter().any(|s| upper.ends_with(s)) {
         return None;
     }
@@ -929,7 +942,7 @@ fn secret_value_from(line: &str, sep: usize, suffixes: &[&str], skip_tag: bool) 
     // shortcut: a short all-letter password is missed, add a dictionary check if that shows up.
     let short_secret = val.len() >= 6
         && val.bytes().any(|b| b.is_ascii_digit() || b"!@#%^&*+/=?~".contains(&b))
-        && names_secret(&upper, env_style);
+        && (weak || names_secret(&upper, env_style));
     if (val.len() < 12 && !short_secret)
         || val.starts_with('[')
         || val.starts_with('<')
@@ -2114,6 +2127,46 @@ mod tests {
             assert!(!red && out == big, "{unit:?} changed");
             let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
             assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
+        }
+    }
+
+    #[test]
+    fn scrubs_pass_and_pwd_keys_but_not_code_or_prose() {
+        for (input, leak) in [
+            ("pass: hunter22", "hunter22"),
+            ("  pass: S3cr3t!", "S3cr3t!"),
+            ("{\"user\": \"a\", \"pass\": \"Zx9kQ2mL7vB\"}", "Zx9kQ2mL7vB"),
+            ("pwd=hunter22", "hunter22"),
+            ("Server=db;Uid=app;Pwd=S3cr3t!x;", "S3cr3t!x"),
+            ("https://x.zoom.us/j/123?pwd=kq9XHxMKWCW1t2ZY", "kq9XHxMKWCW1t2ZY"),
+        ] {
+            let (clean, red) = scrub_secrets(input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+        for keep in [
+            "  pass: Schema.Boolean,",
+            "  pass: *GraphicsAPI.RenderPass,",
+            "  \"pass\": (\"game-passes/v1/{u}\", \"x\"),",
+            "  pass: checks.every((check) => check.pass),",
+            "Tier-2 MCP pass: MCPServers.org confirmed",
+            "fight test: pass",
+            "const pass = current?.storage === storage;",
+            "let mut pwd = ffi::GhosttyString::default();",
+            "PWD=/home/dee/app2 npm test",
+            "echo he${PWD:-000}xx",
+            "overlay=0:0:eof_action=pass:enable='lt(t,2)'",
+            "pass: 3",
+            "pwd: hunter22 is the default in the docs",
+            "{ok ? 'PASS' : data.grade?.buildSuccess === false ? 'FAIL' : '-'}",
+        ] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
+        }
+        for unit in ["pass:", ", pass: a1", "?pwd=", " ;pwd=x1"] {
+            let big = unit.repeat(100_000 / unit.len());
+            let start = std::time::Instant::now();
+            scrub_secrets(&big);
+            let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
+            assert!(start.elapsed().as_millis() < limit, "{unit:?} took {:?}", start.elapsed());
         }
     }
 
