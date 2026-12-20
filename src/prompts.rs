@@ -449,7 +449,8 @@ fn scrub_tokens(s: &str) -> (String, bool) {
                         tok.len() >= min_len && tok.matches('.').count() == 2 && tok.split('.').all(|seg| seg.len() >= 10)
                     } else if pref == "AKIA" || pref == "ASIA" {
                         tok.len() == 20
-                            && tok[4..].bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                            // Base32 after the prefix, as AWS issues them, so `...2026Q4REPORT...` order ids stay.
+                            && tok[4..].bytes().all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(&c))
                             && (pref == "AKIA" || tok.bytes().any(|c| c.is_ascii_digit()))
                     } else if alnum_body {
                         tok.len() >= min_len && tok.bytes().any(|c| c.is_ascii_digit())
@@ -539,7 +540,7 @@ fn scrub_url_creds(s: &str) -> (String, bool) {
 }
 
 fn scrub_kv_secrets(s: &str) -> (String, bool) {
-    const SUFFIXES: &[&str] = &["_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_PASSWD", "APIKEY", "PRIVATE_KEY", "ACCESS_TOKEN"];
+    const SUFFIXES: &[&str] = &["_KEY", "_SECRET", "_TOKEN", "_PASSWORD", "_PASSWD", "APIKEY", "PRIVATE_KEY", "ACCESS_TOKEN", "_CREDENTIAL", "_CREDENTIALS"];
     let mut out = String::with_capacity(s.len());
     let mut redacted = false;
     for (idx, line) in s.split('\n').enumerate() {
@@ -563,6 +564,17 @@ fn scrub_kv_secrets(s: &str) -> (String, bool) {
     (out, redacted)
 }
 
+/// An upper-case key that clearly holds a secret, not just any `*_KEY` / `*_TOKEN` (`cache_key`, `next_token`).
+fn names_secret(key: &str) -> bool {
+    const WORDS: &[&str] = &["PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "CREDENTIAL", "PRIVATE_KEY", "API_KEY", "APIKEY",
+        "AUTH_TOKEN", "ACCESS_TOKEN", "REFRESH_TOKEN"];
+    // Tokens named after the providers `scrub_tokens` knows by prefix (`GH_TOKEN`, `NPM_TOKEN`).
+    const PROVIDERS: &[&str] = &["GH", "GITHUB", "GITLAB", "NPM", "HF", "HUGGINGFACE", "OPENAI", "ANTHROPIC", "XAI", "GROQ",
+        "SENDGRID", "STRIPE", "SLACK", "AWS", "GOOGLE", "GEMINI"];
+    let provider = key.strip_suffix("_TOKEN").or_else(|| key.strip_suffix("_KEY"));
+    WORDS.iter().any(|w| key.contains(w)) || provider.is_some_and(|p| PROVIDERS.contains(&p))
+}
+
 /// Byte range of the value after `sep` when the key just before it names a secret.
 fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usize)> {
     let left = line[..sep].trim_end().trim_end_matches(['"', '\'', '`']);
@@ -578,9 +590,12 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
         Some(q @ ('"' | '\'')) => (at + 1, val[1..].split(q).next().unwrap_or_default()),
         _ => (at, val.split(char::is_whitespace).next().unwrap_or_default()),
     };
-    // Short values (6-11 bytes) count only with a digit or symbol, so `sort_key: created_at` stays.
+    // Short values (6-11 bytes) count only with a digit or symbol and a key that names a secret,
+    // so `partition_key=2024-12-19`, `max_token=128000` and `next_token: 1734567890` stay.
     // shortcut: a short all-letter password is missed, add a dictionary check if that shows up.
-    let short_secret = val.len() >= 6 && val.bytes().any(|b| b.is_ascii_digit() || b"!@#%^&*+/=?~".contains(&b));
+    let short_secret = val.len() >= 6
+        && val.bytes().any(|b| b.is_ascii_digit() || b"!@#%^&*+/=?~".contains(&b))
+        && names_secret(&upper);
     if (val.len() < 12 && !short_secret)
         || val.starts_with('[')
         || val.starts_with('<')
@@ -1393,6 +1408,45 @@ mod tests {
         ] {
             assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
         }
+    }
+
+    #[test]
+    fn keeps_ordinary_short_values_under_non_secret_key_and_token_names() {
+        // The Dec 19 branch review's strings: dates, limits, cursors, ids and public keys are not secrets.
+        let order_id = format!("Order ID {}2026Q4REPORTXYZW", "ASIA");
+        let public_key = format!("PUBLIC_KEY=ssh-ed25519 {} user@host", "AAAAC3Nz".repeat(3));
+        for keep in [
+            "partition_key=2024-12-19 and sort_key=2024-12-20",
+            "set max_token=128000",
+            "cache_key: build-42",
+            "foreign_key: users.id2",
+            "translation_key: home.title2",
+            "The idempotency_key=req-123456",
+            "next_token: 1734567890",
+            "next_page_token=abc123def",
+            public_key.as_str(),
+            "STRIPE_PRICE_KEY: price_1Abc",
+            order_id.as_str(),
+            "key_id: k-2024-01",
+            "Tests pass: 120/124",
+            "primary key: id_2024",
+            "key: v1.2.3",
+            "\"hotkey\": \"cmd+shift+4\"",
+            "MAX_TOKENS=4096",
+        ] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
+        }
+        // Short values under keys that do name a secret are still redacted.
+        for short in [
+            "DB_PASSWORD=hunter22", "api_key: \"Zx9!kq\"", "GH_TOKEN=Ab3dEf9h", "client_secret=s3cr3t!",
+            "AUTH_TOKEN=tok-1234", "db_passwd: pa55word", "PRIVATE_KEY=k3y-9999", "aws_credentials=Abc123xyz",
+            "SMTP_PASSWORD=\"a b c 1\"", "npm_token: n9m-1234",
+        ] {
+            let (clean, red) = scrub_secrets(short);
+            assert!(red && clean.contains("[REDACTED]"), "short secret leaked: {clean}");
+        }
+        // AWS key ids use base32 after the prefix (A-Z, 2-7); this is AWS's documented example id.
+        assert!(scrub_secrets(&format!("key {}IOSFODNN7EXAMPLE here", "AKIA")).1, "AWS key id leaked");
     }
 
     #[test]
