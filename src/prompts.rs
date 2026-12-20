@@ -484,10 +484,9 @@ fn scrub_auth_headers(s: &str) -> (String, bool) {
     while i < bytes.len() {
         let scheme = if bytes[i..].get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"bearer ")) {
             Some(7)
-        } else if bytes[i..].get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"basic ")) {
-            Some(6)
-        } else if bytes[i..].get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"token "))
-            && s[..i].trim_end().to_ascii_lowercase().ends_with("authorization:")
+        } else if bytes[i..].get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"basic "))
+            || (bytes[i..].get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"token "))
+                && s[..i].trim_end().to_ascii_lowercase().ends_with("authorization:"))
         {
             Some(6)
         } else {
