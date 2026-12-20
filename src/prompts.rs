@@ -462,7 +462,8 @@ fn scrub_tokens(s: &str) -> (String, bool) {
         let mut matched_end = None;
         if prev_ok {
             for &(pref, min_len, alnum_body) in PREFIXES {
-                if bytes[i..].starts_with(pref.as_bytes()) {
+                // `key-eyJ…`: a letters-only body would stop at the JWT's first dot, so let `eyJ` take the whole token.
+                if bytes[i..].starts_with(pref.as_bytes()) && !(alnum_body && s[i + pref.len()..].starts_with("eyJ")) {
                     let mut j = i + pref.len();
                     let in_tok = |b: u8| if alnum_body { b.is_ascii_alphanumeric() } else { is_tok_byte(b) };
                     while j < bytes.len() && in_tok(bytes[j]) {
@@ -676,9 +677,16 @@ fn scrub_cli_flags(s: &str) -> (String, bool) {
             let base = t.trim_start_matches(['`', '"', '\'', '(']).rsplit('/').next().unwrap_or(t);
             mysql |= MYSQL.contains(&base);
             pass_arg |= base == "sshpass" || (t == "login" && n > 0 && matches!(&line[words[n - 1].0..words[n - 1].1], "docker" | "podman"));
+            // `-p` after the command sshpass wraps, or after the next command on the line, is a port again.
+            if matches!(base, "ssh" | "scp" | "sftp" | "rsync") || matches!(t, "&&" | "||" | "|" | ";") {
+                (mysql, pass_arg) = (false, false);
+            }
             // `(value range, the position alone says it is a password)`.
             let value = if LONG.contains(&t) {
                 words.get(n + 1).map(|&v| inner(v))
+            } else if let Some(f) = t.split_once('=').map(|(f, _)| f).filter(|f| LONG.contains(f)) {
+                // `--token=X`: the `=` form is not caught by the key=value rule for every flag name.
+                Some(inner((w.0 + f.len() + 1, w.1)))
             } else if pass_arg && t == "-p" {
                 words.get(n + 1).map(|&v| (inner(v).0, true))
             } else if (mysql || pass_arg) && t.len() > 2 && t.starts_with("-p") && !t.starts_with("--") {
@@ -748,7 +756,17 @@ fn skip_yaml_tag<'a>(line: &str, mut at: usize, mut val: &'a str) -> (usize, &'a
 }
 
 /// Byte range of the value after `sep` when the key just before it names a secret.
+/// A skipped `&anchor` or `!!tag` may be the password itself (`password: &Xy7kL9pQ2mZ4 for prod`):
+/// cover it together with the value, or alone as it was before tags were skipped.
 fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usize)> {
+    let at0 = line.len() - line[sep + 1..].trim_start().len();
+    if skip_yaml_tag(line, at0, &line[at0..]).0 == at0 {
+        return secret_value_from(line, sep, suffixes, false);
+    }
+    secret_value_from(line, sep, suffixes, true).map(|(_, end)| (at0, end)).or_else(|| secret_value_from(line, sep, suffixes, false))
+}
+
+fn secret_value_from(line: &str, sep: usize, suffixes: &[&str], skip_tag: bool) -> Option<(usize, usize)> {
     let left = line[..sep].trim_end().trim_end_matches(['"', '\'', '`']);
     let key = &left[left.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).len()..];
     let upper = key.to_ascii_uppercase().replace('-', "_");
@@ -760,7 +778,8 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
         return None;
     }
     let val = line[sep + 1..].trim_start();
-    let (at, val) = skip_yaml_tag(line, line.len() - val.len(), val);
+    let at = line.len() - val.len();
+    let (at, val) = if skip_tag { skip_yaml_tag(line, at, val) } else { (at, val) };
     // A quoted value runs to its closing quote, so `!@#` and spaces in passwords stay covered.
     let (at, val) = match val.chars().next() {
         Some(q @ ('"' | '\'')) => (at + 1, val[1..].split(q).next().unwrap_or_default()),
@@ -1899,17 +1918,25 @@ mod tests {
             ("tool --token a1b2c3d4e5f6g7h8", "a1b2c3d4e5f6g7h8"),
             ("tool --api-key abcdef123456 --verbose", "abcdef123456"),
             ("tool --client-secret Zx9kQ2mL7vB", "Zx9kQ2mL7vB"),
+            ("tool --token=hunter22", "hunter22"),
+            ("tool --with-token=\"S3cr3t!x\"", "S3cr3t!x"),
             ("gh auth login --with-token ghx9Kq2Lm7Zt3Xv8Bn4Rw5Hy6Pc1Jd0Fg", "ghx9Kq2Lm7Zt3Xv8Bn4Rw5Hy6Pc1Jd0Fg"),
             ("mysql -u root -pHunter22 app", "Hunter22"),
             ("mysqldump -uroot -p'p@ss w0rd' db > dump.sql", "p@ss w0rd"),
             ("docker exec db mysql -uroot -psecret1", "secret1"),
             ("sshpass -p 'S3cr3t!' ssh root@host", "S3cr3t!"),
             ("sshpass -p hunter ssh root@host", "hunter"),
+            ("key-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+             "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
             ("docker login -u deploy -p hunter22 registry.example.com", "hunter22"),
             // YAML core tag and anchor in front of the value.
             ("password: !!str hunter22", "hunter22"),
             ("password: &pw hunter22", "hunter22"),
             ("db_password: &pw !!str S3cr3t!x", "S3cr3t!x"),
+            // A password that itself looks like an anchor or tag stays covered.
+            ("password: &Xy7kL9pQ2mZ4 for prod", "Xy7kL9pQ2mZ4"),
+            ("DB_PASSWORD=&Xy7kL9pQ2mZ4 ./run.sh", "Xy7kL9pQ2mZ4"),
+            ("password: !!Secretpassword (rotated)", "Secretpassword"),
         ] {
             let (clean, red) = scrub_secrets(input);
             assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
@@ -1933,6 +1960,8 @@ mod tests {
             "tool --password",
             "tool --token 12345",
             "sshpass -f /run/secrets/pw ssh host",
+            "sshpass -f /run/secrets/pw ssh -p 2222 host",
+            "docker login reg && docker run -p 8080:80 nginx",
             "the key-value store and api-key-rotation-policy-for-production-2024",
             "secret_rotation_policy_enabled_for_production_2024_and_more",
             "see pypi-mirror and r8_ratio and sbp_value and key-management-service",
