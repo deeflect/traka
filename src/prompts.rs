@@ -749,6 +749,13 @@ fn scrub_cli_flags(s: &str) -> (String, bool) {
             }
             .filter(|e| rest[*e..].starts_with(char::is_whitespace) || *e == rest.len())
             .unwrap_or_else(|| rest.find(char::is_whitespace).unwrap_or(rest.len()));
+            // `--token="p@ss w0rd"`: a quote right after the first `=` runs to its closing quote. Linear: each search
+            // stops at the next quote of its kind, which no earlier word's search passed.
+            let eq = rest[..end].find('=').map(|e| e + 1).filter(|&e| rest[e..].starts_with(['"', '\'']));
+            let end = eq
+                .and_then(|e| rest[e + 1..].find(&rest[e..e + 1]).map(|c| e + c + 2))
+                .filter(|&c| c > end && (c == rest.len() || rest[c..].starts_with(char::is_whitespace)))
+                .unwrap_or(end);
             words.push((i, i + end));
             i += end;
         }
@@ -2099,6 +2106,30 @@ mod tests {
             let (out, red) = scrub_secrets(&big);
             let took = start.elapsed();
             assert!(!red && out == big, "{unit:?} changed");
+            let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
+            assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
+        }
+    }
+
+    #[test]
+    fn scrubs_quoted_flag_values_with_spaces_after_equals() {
+        for (input, leak) in [
+            ("tool --token=\"p@ss w0rd\"", "w0rd"),
+            ("tool --with-token=\"p@ss w0rd\" --yes", "w0rd"),
+            ("tool --password='correct horse battery' -v", "horse battery"),
+        ] {
+            let (clean, red) = scrub_secrets(input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+        for keep in ["tool --token=\"$GH_TOKEN\" --name=\"my app\"", "x --title=\"a b c\" --token=\"${{ secrets.T }}\""] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
+        }
+        // Many open `="` words on one line stay linear.
+        for unit in ["a=\" ", "--token=\"x ", "--token='x\" "] {
+            let big = unit.repeat(100_000 / unit.len());
+            let start = std::time::Instant::now();
+            scrub_secrets(&big);
+            let took = start.elapsed();
             let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
             assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
         }
