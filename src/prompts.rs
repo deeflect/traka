@@ -519,8 +519,9 @@ fn scrub_tokens(s: &str) -> (String, bool) {
                     let tok = &s[i..j];
                     let ok = if pref == "AKIA" || pref == "ASIA" {
                         tok.len() == 20
-                            // Base32 after the prefix, as AWS issues them, so `...2026Q4REPORT...` order ids stay.
-                            && tok[4..].bytes().all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(&c))
+                            // Base32 after `ASIA`, as AWS issues them, so `...2026Q4REPORT...` order ids stay; `AKIA` is rare enough
+                            // in ordinary text to take any upper-case letters and digits.
+                            && tok[4..].bytes().all(|c| c.is_ascii_uppercase() || if pref == "AKIA" { c.is_ascii_digit() } else { (b'2'..=b'7').contains(&c) })
                             && (pref == "AKIA" || tok.bytes().any(|c| c.is_ascii_digit()))
                     } else if alnum_body {
                         tok.len() >= min_len && tok.bytes().any(|c| c.is_ascii_digit())
@@ -534,6 +535,9 @@ fn scrub_tokens(s: &str) -> (String, bool) {
                 }
             }
         }
+        if prev_ok && matched_end.is_none() {
+            matched_end = vendor_shape_end(bytes, i);
+        }
         if let Some(end) = matched_end {
             out.push_str("[REDACTED]");
             redacted = true;
@@ -545,6 +549,45 @@ fn scrub_tokens(s: &str) -> (String, bool) {
         }
     }
     (out, redacted)
+}
+
+/// End of a vendor token with a fixed shape and no long prefix (Twilio, Resend, Telegram, Discord) starting at `i`.
+/// Each check reads at most 80 bytes, so the scan stays linear.
+fn vendor_shape_end(b: &[u8], i: usize) -> Option<usize> {
+    let at = |k: usize| b.get(k).copied().unwrap_or(b' ');
+    let run = |from: usize, max: usize, ok: fn(u8) -> bool| (from..(from + max).min(b.len())).take_while(|&k| ok(b[k])).count();
+    let url64 = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    let end_if = |end: usize, ok: bool| (ok && !url64(at(end))).then_some(end);
+    match b[i] {
+        // Twilio API key or account SID: `SK`/`AC` and 32 lower-case hex.
+        b'S' | b'A' if b[i..].starts_with(b"SK") || b[i..].starts_with(b"AC") => {
+            end_if(i + 34, run(i + 2, 33, |c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) == 32)
+        }
+        // Resend: `re_`, 8 letters or digits, `_`, 24 letters or digits.
+        b'r' if b[i..].starts_with(b"re_") => {
+            end_if(i + 36, run(i + 3, 9, |c| c.is_ascii_alphanumeric()) == 8 && at(i + 11) == b'_' && run(i + 12, 25, |c| c.is_ascii_alphanumeric()) == 24)
+        }
+        // Telegram bot token: the bot id, `:A`, 34 url-safe base64 bytes.
+        b'0'..=b'9' => {
+            let d = run(i, 17, |c| c.is_ascii_digit());
+            end_if(i + d + 36, (5..=16).contains(&d) && b[i + d..].starts_with(b":A") && run(i + d + 2, 35, |c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') == 34)
+        }
+        // Discord bot token: base64 of the decimal bot id (each 4-byte group starts with M/N/O then D/T/j/z), `.`, 6, `.`, 27-38.
+        b'M' | b'N' | b'O' => {
+            let id = run(i, 27, |c| c.is_ascii_alphanumeric());
+            let digits = (0..id).all(|k| match k % 4 {
+                0 => b"MNO".contains(&b[i + k]),
+                // The last byte of an unpadded partial group carries only two bits: `A`, `Q`, `g` or `w`.
+                1 => b"DTjz".contains(&b[i + k]) || (k + 1 == id && b"AQgw".contains(&b[i + k])),
+                _ => true,
+            });
+            let ts = i + id + 1;
+            let hmac = ts + 7;
+            let n = run(hmac, 39, |c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+            end_if(hmac + n, (23..=26).contains(&id) && digits && at(ts - 1) == b'.' && run(ts, 7, |c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') == 6 && at(hmac - 1) == b'.' && (27..=38).contains(&n))
+        }
+        _ => None,
+    }
 }
 
 fn scrub_auth_headers(s: &str) -> (String, bool) {
@@ -2056,6 +2099,57 @@ mod tests {
             let (out, red) = scrub_secrets(&big);
             let took = start.elapsed();
             assert!(!red && out == big, "{unit:?} changed");
+            let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
+            assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
+        }
+    }
+
+    #[test]
+    fn scrubs_fixed_shape_vendor_tokens() {
+        // Fake values built here; none is a real credential.
+        let hex = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let b64 = "Qk3Lm9Zt2Xv7Bn4Rw8Hy5Pc1Jd6Fg0Sa3Ue9Ti2Ok7Wl4";
+        let tokens = [
+            format!("AKIA{}", "Q7X9Z1B8".repeat(2)),
+            format!("SK{hex}"),
+            format!("AC{hex}"),
+            format!("8012235385:AA{}", &b64[..33]),
+            format!("re_{}_{}", &b64[..8], &b64[8..32]),
+            // Discord: base64 of the decimal bot id, then two more parts.
+            format!("NzYyMjYzMjIxMjA2MTc1OTc5.{}.{}", &b64[..6], &b64[6..33]),
+            format!("NTU2MjYxMzkwMjgxNTEwMjIxNg.{}.{}", &b64[..6], &b64[6..44]),
+        ];
+        for tok in &tokens {
+            for text in [format!("here is my key {tok} please use it"), format!("`{tok}`"), format!("token {tok}.")] {
+                let (clean, red) = scrub_secrets(&text);
+                assert!(red && !clean.contains(tok.as_str()), "{tok} leaked: {clean}");
+            }
+        }
+        for keep in [
+            "the SKU is SK1234 and ACME ships it",
+            &format!("md5 {hex} and sha {hex}{}", &hex[..8]),
+            &format!("SK{hex}0 is too long, AC{} too short", &hex[..31]),
+            "re_compile_pattern_for_the_url_matcher_x",
+            "at 2026-12-20 10:30:AAx it said 12345678:AAshort",
+            "NzYyMjYzMjIxMjA2MTc1OTc5 alone is just base64",
+            "Component.displayName.withSomethingLongEnoughHere",
+        ] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
+        }
+        // Each new shape reads a bounded number of bytes, so long near-misses stay linear.
+        let units = [
+            format!("SK{}-", &hex[..31]),
+            format!("re_{}_{}-", &b64[..8], &b64[..23]),
+            format!("1234567890:AA{}.", &b64[..32]),
+            format!("NzYyMjYzMjIxMjA2MTc1OTc5.{}.-", &b64[..6]),
+            "MDNz-".to_string(),
+            "AKIA-".to_string(),
+        ];
+        for unit in &units {
+            let big = unit.repeat(100_000 / unit.len());
+            let start = std::time::Instant::now();
+            scrub_secrets(&big);
+            let took = start.elapsed();
             let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
             assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
         }
