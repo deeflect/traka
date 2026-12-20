@@ -736,11 +736,17 @@ fn looks_like_code(v: &str, more: bool) -> bool {
         '[' => ']',
         _ => return false,
     };
-    let inner = &rest[1..];
+    // A borrow, a nested call or tuple, or a JSON-escaped quote may come first: `Option<&str>`, `f(("A",), x)`, `get(\"k\")`.
+    let inner = rest[1..].trim_start_matches(['&', '*', '(', '\\']);
     let arg = &inner[..inner.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(inner.len())];
     // `bare` has its trailing `)` / `]` trimmed, so `randomUUID()` arrives as `randomUUID(`.
     match arg.bytes().next() {
-        None => inner.is_empty() || inner.starts_with([close, '"', '\'', '[', '{']),
+        // After an empty call no word may follow: `f().x` and `f()\n` are code, `Abc()Def123` is not.
+        None => {
+            inner.is_empty()
+                || inner.starts_with(['"', '\'', '[', '{'])
+                || inner.strip_prefix(close).is_some_and(|t| !t.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        }
         // `parts[0]` is code; `hunter[22]` and `Secret(99)` are passwords.
         Some(b) if b.is_ascii_digit() => {
             arg.bytes().all(|b| b.is_ascii_digit())
@@ -1668,6 +1674,12 @@ mod tests {
             "    token = get_secret([\"GH_APP_TOKEN\"], cache)",
             "    const token=parts[1];",
             "dict(secret=argv[1], other=1)",
+            // Review 10 replay: borrows, nested calls and escaped quotes are code too.
+            "        token: Option<&HeaderValue>) -> Result<()> {",
+            "        token: parse_bearer(&header[0])?,",
+            "        token = first_value((\"OPENAI_API_KEY\",), env)",
+            "        token = query.get(\\\"token\\\") or None",
+            "  const token = createToken().trim();",
         ] {
             assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
         }
@@ -1704,6 +1716,10 @@ mod tests {
             ("password: welcome!", "welcome"),
             ("token: GITHUBTOKENVALUEX", "GITHUBTOKENVALUEX"),
             ("token: Abc(12345678abcdef", "12345678abcdef"),
+            // Review 10: an empty call followed by more password, and a borrow before digits.
+            ("password: Abc()Def123", "Def123"),
+            ("password: Secret(&99)", "Secret(&99"),
+            ("token: Pass((2024)", "Pass((2024"),
         ] {
             let (clean, red) = scrub_secrets(input);
             assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
