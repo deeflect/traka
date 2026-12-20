@@ -838,7 +838,13 @@ fn names_secret(key: &str, env_style: bool) -> bool {
 /// `!!str hunter22` and `&pw hunter22`: the value follows a core tag or an anchor. A custom `!tag` stays put:
 /// `!secret db_password` and `!Ref DbPassword` name a secret, they are not one; `!vault |` is a block.
 fn skip_yaml_tag<'a>(line: &str, mut at: usize, mut val: &'a str) -> (usize, &'a str) {
-    while let Some((w, rest)) = val.split_once(' ') {
+    loop {
+        // Read only the first word, so a long line of `a:a:…` is not searched to its end from every `:`.
+        let n = val.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '!' | '&' | '_' | '-'))).unwrap_or(val.len());
+        let (w, rest) = val.split_at(n);
+        if !rest.starts_with([' ', '\t']) {
+            break;
+        }
         let rest = rest.trim_start();
         let tag = w.strip_prefix("!!").is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphabetic()))
             || w.strip_prefix('&').is_some_and(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')));
@@ -2108,6 +2114,23 @@ mod tests {
             assert!(!red && out == big, "{unit:?} changed");
             let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
             assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
+        }
+    }
+
+    #[test]
+    fn scrubs_values_after_a_tab_separated_yaml_tag() {
+        for (input, leak) in [("password: &pw\thunter22", "hunter22"), ("db_password:\t&pw\tS3cr3t!x", "S3cr3t!x"), ("password: !!str\thunter22", "hunter22")] {
+            let (clean, red) = scrub_secrets(input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+        for keep in ["password: &pw", "name: &base\tweb", "password: !vault\t|"] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
+        }
+        for big in [format!("password: {}x", "&a\t".repeat(25_000)), "password:\t&a\t".repeat(8_000)] {
+            let start = std::time::Instant::now();
+            scrub_secrets(&big);
+            let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
+            assert!(start.elapsed().as_millis() < limit, "tag chain took {:?}", start.elapsed());
         }
     }
 
