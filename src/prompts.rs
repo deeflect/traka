@@ -391,6 +391,11 @@ pub fn scrub_secrets(input: &str) -> (String, bool) {
     out = s6;
     redacted |= r6;
 
+    // 7. `--password X`, `mysql -pX`, `sshpass -p X`.
+    let (s7, r7) = scrub_cli_flags(&out);
+    out = s7;
+    redacted |= r7;
+
     (out, redacted)
 }
 
@@ -432,6 +437,20 @@ fn scrub_tokens(s: &str) -> (String, bool) {
         ("AKIA", 20, true),
         ("ASIA", 20, true),
         ("eyJ", 36, false),
+        ("shpat_", 38, true),
+        ("shpss_", 38, true),
+        ("lin_api_", 48, true),
+        ("secret_", 50, true),
+        ("ntn_", 40, true),
+        ("figd_", 45, false),
+        ("pypi-AgEIcHlwaS5vcmc", 60, false),
+        ("sbp_", 44, true),
+        ("dop_v1_", 70, true),
+        ("PMAK-", 55, false),
+        ("ATATT", 100, false),
+        ("r8_", 40, true),
+        ("key-", 36, true),
+        ("hooks.slack.com/services/", 60, false),
     ];
 
     let bytes = s.as_bytes();
@@ -613,6 +632,87 @@ fn scrub_cli_user(s: &str) -> (String, bool) {
     (out, redacted)
 }
 
+/// Secret passed as a flag value: `--password X` / `--token X` (a space where `=` is already covered),
+/// `mysql -pX` (glued, as the client wants it), `sshpass -p X` and `docker login -p X`.
+/// shortcut: `-p X` after any other command is a port or a path, so it stays; a short all-letter `--token` value stays too.
+fn scrub_cli_flags(s: &str) -> (String, bool) {
+    const LONG: &[&str] = &["--password", "--passwd", "--token", "--api-key", "--apikey", "--auth-token", "--access-token",
+        "--client-secret", "--with-token"];
+    const MYSQL: &[&str] = &["mysql", "mysqldump", "mysqladmin", "mysqlcheck", "mysqlimport", "mariadb", "mariadb-dump"];
+    let mut out = String::with_capacity(s.len());
+    let mut redacted = false;
+    for (idx, line) in s.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        // Words, with a quoted word kept whole; `(start, end)` of each, quotes included.
+        let mut words: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < line.len() {
+            let rest = &line[i..];
+            if rest.starts_with(char::is_whitespace) {
+                i += rest.chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
+            let end = match rest.chars().next() {
+                Some(q @ ('"' | '\'')) => rest[1..].find(q).map(|e| e + 2),
+                _ => None,
+            }
+            .filter(|e| rest[*e..].starts_with(char::is_whitespace) || *e == rest.len())
+            .unwrap_or_else(|| rest.find(char::is_whitespace).unwrap_or(rest.len()));
+            words.push((i, i + end));
+            i += end;
+        }
+        // The word without its quotes, and whether it had any.
+        let inner = |(a, b): (usize, usize)| match line[a..b].chars().next() {
+            Some('"' | '\'') if b - a >= 2 && line[a..b].ends_with(&line[a..a + 1]) => ((a + 1, b - 1), true),
+            _ => ((a, b), false),
+        };
+        // `-pX`/`-p X` apply only after the command that takes a password there.
+        let (mut mysql, mut pass_arg) = (false, false);
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for (n, &w) in words.iter().enumerate() {
+            let t = &line[w.0..w.1];
+            let base = t.trim_start_matches(['`', '"', '\'', '(']).rsplit('/').next().unwrap_or(t);
+            mysql |= MYSQL.contains(&base);
+            pass_arg |= base == "sshpass" || (t == "login" && n > 0 && matches!(&line[words[n - 1].0..words[n - 1].1], "docker" | "podman"));
+            // `(value range, the position alone says it is a password)`.
+            let value = if LONG.contains(&t) {
+                words.get(n + 1).map(|&v| inner(v))
+            } else if pass_arg && t == "-p" {
+                words.get(n + 1).map(|&v| (inner(v).0, true))
+            } else if (mysql || pass_arg) && t.len() > 2 && t.starts_with("-p") && !t.starts_with("--") {
+                Some((inner((w.0 + 2, w.1)).0, true))
+            } else {
+                None
+            };
+            let Some(((a, b), explicit)) = value else { continue };
+            let v = &line[a..b];
+            if v.is_empty() || v.starts_with(['-', '$', '<', '[', '{', '(', '/', '~', '.', '\\']) || v.contains("[REDACTED") {
+                continue;
+            }
+            // After `--token` an unquoted word must look like a credential (a digit, a symbol or mixed case),
+            // so prose such as `--token explicitly` stays; a quoted value or one after `-p` is taken as it is.
+            let has = |f: fn(&u8) -> bool| v.bytes().any(|b| f(&b));
+            let looks = v.len() >= 6
+                && (has(u8::is_ascii_digit) || v.bytes().any(|b| b"!@#%^&*+=?".contains(&b)) || (has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase)));
+            let num = v.trim_end_matches([',', ';', '.', ')', '"', '\'']).parse::<f64>().is_ok();
+            if explicit || (looks && !num && !matches!(v, "true" | "false")) {
+                hits.push((a, b));
+            }
+        }
+        let mut copied = 0;
+        for (a, b) in hits {
+            out.push_str(&line[copied..a]);
+            out.push_str("[REDACTED]");
+            copied = b;
+            redacted = true;
+        }
+        out.push_str(&line[copied..]);
+    }
+    (out, redacted)
+}
+
 /// Whole key names that hold a secret (`password`, `x-api-key` after `-` → `_`, `PGPASSWORD`).
 const SECRET_NAMES: &[&str] = &["PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "TOKEN", "API_KEY", "APIKEY", "AUTHORIZATION",
     "PROXY_AUTHORIZATION", "COOKIE", "SET_COOKIE", "PGPASSWORD", "MYSQL_PWD"];
@@ -632,6 +732,21 @@ fn names_secret(key: &str, env_style: bool) -> bool {
         || (env_style && key.ends_with("_TOKEN"))
 }
 
+/// `!!str hunter22` and `&pw hunter22`: the value follows a core tag or an anchor. A custom `!tag` stays put:
+/// `!secret db_password` and `!Ref DbPassword` name a secret, they are not one; `!vault |` is a block.
+fn skip_yaml_tag<'a>(line: &str, mut at: usize, mut val: &'a str) -> (usize, &'a str) {
+    while let Some((w, rest)) = val.split_once(' ') {
+        let rest = rest.trim_start();
+        let tag = w.strip_prefix("!!").is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphabetic()))
+            || w.strip_prefix('&').is_some_and(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')));
+        if !tag || rest.is_empty() || rest.starts_with(['|', '>', '#']) {
+            break;
+        }
+        (at, val) = (line.len() - rest.len(), rest);
+    }
+    (at, val)
+}
+
 /// Byte range of the value after `sep` when the key just before it names a secret.
 fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usize)> {
     let left = line[..sep].trim_end().trim_end_matches(['"', '\'', '`']);
@@ -645,7 +760,7 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
         return None;
     }
     let val = line[sep + 1..].trim_start();
-    let at = line.len() - val.len();
+    let (at, val) = skip_yaml_tag(line, line.len() - val.len(), val);
     // A quoted value runs to its closing quote, so `!@#` and spaces in passwords stay covered.
     let (at, val) = match val.chars().next() {
         Some(q @ ('"' | '\'')) => (at + 1, val[1..].split(q).next().unwrap_or_default()),
@@ -1748,6 +1863,87 @@ mod tests {
         assert_eq!(scrub_secrets("Cookie: a=b; c=d").0, "Cookie: [REDACTED]");
         assert_eq!(scrub_secrets("Authorization: Bot abcdefghij123456").0, "Authorization: Bot [REDACTED]");
         for keep in ["authorization: required", "Authorization: the user must log in", "  headers: { authorization: authHeader },"] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
+        }
+    }
+
+    #[test]
+    fn scrubs_cli_password_flags_vendor_prefixes_and_yaml_tags() {
+        // Fake values built here; none is a real credential.
+        let hex = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2";
+        let alnum = "Qk3Lm9Zt2Xv7Bn4Rw8Hy5Pc1Jd6Fg0Sa3Ue9Ti2Ok7Wl4";
+        let vendor = [
+            format!("shpat_{}", &hex[..32]),
+            format!("lin_api_{}", &alnum[..40]),
+            format!("secret_{}", &alnum[..43]),
+            format!("ntn_{}", &alnum[..44]),
+            format!("figd_{}-{}", &alnum[..20], &alnum[20..40]),
+            format!("pypi-AgEIcHlwaS5vcmc{}", alnum.repeat(2)),
+            format!("sbp_{}", &hex[..40]),
+            format!("dop_v1_{}", &hex[..64]),
+            format!("PMAK-{}-{}", &hex[..24], &hex[..34]),
+            format!("ATATT3xFfGF0{}", alnum.repeat(3)),
+            format!("r8_{}", &alnum[..37]),
+            format!("key-{}", &hex[..32]),
+            format!("https://hooks.slack.com/services/T0A1B2C3D/B4E5F6G7H/{}", &alnum[..24]),
+        ];
+        for tok in &vendor {
+            let (clean, red) = scrub_secrets(&format!("here is my key {tok} please use it"));
+            assert!(red && !clean.contains(&tok[tok.len() - 20..]), "{tok} leaked: {clean}");
+        }
+        // Flags with a space instead of `=`, mysql-style `-pSECRET`, `-p SECRET` after sshpass / docker login.
+        for (input, leak) in [
+            ("run it with --password hunter22 now", "hunter22"),
+            ("deploy --password 'p@ss w0rd' --yes", "p@ss w0rd"),
+            ("deploy --password \"correcthorsebattery\"", "correcthorsebattery"),
+            ("tool --token a1b2c3d4e5f6g7h8", "a1b2c3d4e5f6g7h8"),
+            ("tool --api-key abcdef123456 --verbose", "abcdef123456"),
+            ("tool --client-secret Zx9kQ2mL7vB", "Zx9kQ2mL7vB"),
+            ("gh auth login --with-token ghx9Kq2Lm7Zt3Xv8Bn4Rw5Hy6Pc1Jd0Fg", "ghx9Kq2Lm7Zt3Xv8Bn4Rw5Hy6Pc1Jd0Fg"),
+            ("mysql -u root -pHunter22 app", "Hunter22"),
+            ("mysqldump -uroot -p'p@ss w0rd' db > dump.sql", "p@ss w0rd"),
+            ("docker exec db mysql -uroot -psecret1", "secret1"),
+            ("sshpass -p 'S3cr3t!' ssh root@host", "S3cr3t!"),
+            ("sshpass -p hunter ssh root@host", "hunter"),
+            ("docker login -u deploy -p hunter22 registry.example.com", "hunter22"),
+            // YAML core tag and anchor in front of the value.
+            ("password: !!str hunter22", "hunter22"),
+            ("password: &pw hunter22", "hunter22"),
+            ("db_password: &pw !!str S3cr3t!x", "S3cr3t!x"),
+        ] {
+            let (clean, red) = scrub_secrets(input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+        // Ordinary text and commands stay as written.
+        for keep in [
+            "mkdir -p /tmp/a/b",
+            "ssh -p 2222 host",
+            "docker run -p 8080:80 nginx",
+            "docker run -p8080:80 mysql:8",
+            "docker run -p3306:3306 mysql",
+            "mysql -u root -p mydb",
+            "mysql -h db -P 3306 -u root",
+            "docker login --password-stdin registry.example.com",
+            "gh auth login --with-token < token.txt",
+            "tool --token $GH_TOKEN --password \"$DB_PASS\"",
+            "tool --password <your-password> --token ${{ secrets.TOKEN }}",
+            "pass it with the --password flag or --token explicitly",
+            "docker build --secret id=npm,src=.npmrc .",
+            "tool --token-file /run/secrets/token --password-file /run/secrets/pw",
+            "tool --password",
+            "tool --token 12345",
+            "sshpass -f /run/secrets/pw ssh host",
+            "the key-value store and api-key-rotation-policy-for-production-2024",
+            "secret_rotation_policy_enabled_for_production_2024_and_more",
+            "see pypi-mirror and r8_ratio and sbp_value and key-management-service",
+            "password: !vault |",
+            "password: &pw",
+            "password: !!str",
+            "db_password: !Ref DbPassword",
+            "token: !secret db_token_name",
+            "password: !GetAtt Secret.Password",
+            "name: &base web\nreplicas: 3",
+        ] {
             assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
         }
     }
