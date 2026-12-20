@@ -95,25 +95,23 @@ impl RawUsage {
     }
 }
 
-pub fn parse_file(path: &Path) -> SessionData {
+pub fn parse_file(path: &Path) -> Result<SessionData, String> {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("unknown");
     let stem = name.strip_suffix(".jsonl.zst").or_else(|| name.strip_suffix(".jsonl")).unwrap_or(name);
     let mut data = SessionData { id: format!("codex:{stem}"), harness: "codex".into(), ..Default::default() };
 
     let mut child: Option<Child> = None;
     let reader: Box<dyn Read> = if name.ends_with(".zst") {
-        let Ok(mut c) = Command::new("/opt/homebrew/bin/zstd").args(["-dc", "--quiet"]).arg(path).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
-            return data;
-        };
+        let mut c = Command::new("/opt/homebrew/bin/zstd").args(["-dc", "--quiet"]).arg(path).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+            .map_err(|e| format!("zstd: {e}"))?;
         let Some(stdout) = c.stdout.take() else {
             let _ = c.wait();
-            return data;
+            return Err("zstd: missing output".into());
         };
         child = Some(c);
         Box::new(stdout)
     } else {
-        let Ok(f) = File::open(path) else { return data };
-        Box::new(f)
+        Box::new(File::open(path).map_err(|e| e.to_string())?)
     };
     let mut buf = BufReader::with_capacity(256 * 1024, reader);
 
@@ -140,11 +138,16 @@ pub fn parse_file(path: &Path) -> SessionData {
     let mut saw_user_msg_event = false;
     let mut saw_interrupt = false;
     let mut raw = Vec::new();
+    let mut read_err = None;
 
     loop {
         raw.clear();
         match buf.read_until(b'\n', &mut raw) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(e) => {
+                read_err = Some(e.to_string());
+                break;
+            }
             Ok(_) => {}
         }
         let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
@@ -412,10 +415,13 @@ pub fn parse_file(path: &Path) -> SessionData {
             _ => {}
         }
     }
+    drop(buf);
     if let Some(mut c) = child {
-        let _ = c.wait();
+        let status = c.wait().map_err(|e| e.to_string())?;
+        // A corrupt archive still streams a prefix before zstd fails; never store that as the whole session.
+        if !status.success() { return Err(format!("zstd exited with {status}")); }
     }
-    data
+    read_err.map_or(Ok(data), Err)
 }
 
 pub fn ingest_codex_logs(conn: &Connection, home: &Path) -> usize {
@@ -499,7 +505,7 @@ mod tests {
             r#"{"timestamp":"2026-11-20T12:00:06Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":4200,"time_to_first_token_ms":900}}"#,
         ];
         fs::write(&path, lines.join("\n")).unwrap();
-        let mut s = parse_file(&path);
+        let mut s = parse_file(&path).unwrap();
         finalize_session(&mut s);
 
         assert_eq!(s.prompts, 1);
@@ -510,7 +516,7 @@ mod tests {
         // Verify .jsonl.zst streaming round-trip
         let zst_path = dir.join("rollout-2.jsonl.zst");
         assert!(Command::new("/opt/homebrew/bin/zstd").args(["-q", "-o"]).arg(&zst_path).arg(&path).status().unwrap().success());
-        let mut s2 = parse_file(&zst_path);
+        let mut s2 = parse_file(&zst_path).unwrap();
         finalize_session(&mut s2);
         assert_eq!(s2.turns.len(), 1);
         assert_eq!(s2.tools.len(), 2);

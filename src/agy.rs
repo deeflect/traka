@@ -42,26 +42,30 @@ fn shm_path(db: &Path) -> PathBuf {
     PathBuf::from(format!("{}-shm", db.display()))
 }
 
-fn with_db<T: Default>(db: &Path, f: impl FnOnce(&Connection) -> T) -> T {
+fn with_db<T>(db: &Path, f: impl FnOnce(&Connection) -> T) -> Result<T, String> {
+    // read_conn tolerates missing tables, so prove the file is SQLite before trusting an empty read.
+    let run = |c: Connection| {
+        c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+        Ok(f(&c))
+    };
     if !wal_path(db).is_file() {
         let uri = format!("file:{}?mode=ro&immutable=1", db.display());
         return Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
-            .map(|c| f(&c))
-            .unwrap_or_default();
+            .map_err(|e| e.to_string())
+            .and_then(run);
     }
     let tmp = std::env::temp_dir().join(format!("traka-agy-{}-{:?}", std::process::id(), std::thread::current().id()));
     let copy = tmp.join("c.db");
     let out = fs::create_dir_all(&tmp)
         .and_then(|()| fs::copy(db, &copy))
         .and_then(|_| fs::copy(wal_path(db), wal_path(&copy)))
-        .ok()
+        .map_err(|e| e.to_string())
         .and_then(|_| {
             if shm_path(db).is_file() {
                 let _ = fs::copy(shm_path(db), shm_path(&copy));
             }
-            Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE).ok().map(|c| f(&c))
-        })
-        .unwrap_or_default();
+            Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string()).and_then(run)
+        });
     let _ = fs::remove_dir_all(&tmp);
     out
 }
@@ -76,14 +80,14 @@ struct ToolArgs {
     tool: Option<String>,
 }
 
-pub fn parse_file(db: &Path) -> SessionData {
+pub fn parse_file(db: &Path) -> Result<SessionData, String> {
     let stem = db.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
-    let mut data = with_db(db, |c| read_conn(c, stem));
+    let mut data = with_db(db, |c| read_conn(c, stem))?;
     if data.parent_id.as_deref() == Some(format!("agy:{stem}").as_str()) {
         data.parent_id = None;
         data.is_subagent = false;
     }
-    data
+    Ok(data)
 }
 
 fn read_conn(c: &Connection, stem: &str) -> SessionData {
@@ -529,7 +533,7 @@ mod tests {
         c.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)", [pb_msg(7, b"file:///w/app")]).unwrap();
         drop(c);
 
-        let mut s = parse_file(&db);
+        let mut s = parse_file(&db).unwrap();
         finalize_session(&mut s);
         assert_eq!(s.prompts, 1);
         assert_eq!(s.plan_handoffs, 1);

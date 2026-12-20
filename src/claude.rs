@@ -200,10 +200,10 @@ struct TargetArg {
     path: Option<String>,
 }
 
-pub fn parse_file(path: &Path) -> SessionData {
+pub fn parse_file(path: &Path) -> Result<SessionData, String> {
     let (id, is_subagent, parent_id) = session_identity(path);
     let mut data = SessionData { id, harness: "claude".into(), is_subagent, parent_id, ..Default::default() };
-    let Ok(f) = File::open(path) else { return data };
+    let f = File::open(path).map_err(|e| e.to_string())?;
     let mut reader = BufReader::with_capacity(256 * 1024, f);
 
     let f_usage = Finder::new(br#""usage""#);
@@ -224,9 +224,8 @@ pub fn parse_file(path: &Path) -> SessionData {
 
     loop {
         raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        if reader.read_until(b'\n', &mut raw).map_err(|e| e.to_string())? == 0 {
+            break;
         }
         let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
         if line.is_empty() {
@@ -532,7 +531,7 @@ pub fn parse_file(path: &Path) -> SessionData {
         }
     }
 
-    data
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -555,7 +554,7 @@ mod tests {
             r#"{"type":"cost-state","totalAPIDuration":5000,"totalAPIDurationWithoutRetries":4200,"totalToolDuration":900,"totalLinesAdded":40,"totalLinesRemoved":12}"#,
         ];
         fs::write(&main_path, lines.join("\n")).unwrap();
-        let mut s = parse_file(&main_path);
+        let mut s = parse_file(&main_path).unwrap();
         finalize_session(&mut s);
 
         assert_eq!(s.prompts, 1);

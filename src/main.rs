@@ -247,11 +247,19 @@ fn cmd_sync(home: &Path, db_path: &Path, full: bool) -> Result<(), String> {
                 loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some((harness, path, mtime_ms, size_bytes)) = targets.get(i) else { break };
-                    let mut session = match *harness {
+                    let parsed = match *harness {
                         "claude" => claude::parse_file(path),
                         "codex" => codex::parse_file(path),
                         "agy" => agy::parse_file(path),
                         _ => continue,
+                    };
+                    // No row and no watermark, so the next sync retries the file.
+                    let mut session = match parsed {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("traka: skipped unreadable {}: {e}", path.display());
+                            continue;
+                        }
                     };
                     finalize_session(&mut session);
                     let meta = FileMeta {
@@ -303,4 +311,34 @@ fn cmd_sync(home: &Path, db_path: &Path, full: bool) -> Result<(), String> {
         compress::fmt_bytes(db_bytes),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_session_files_are_not_stored_or_watermarked() {
+        let home = std::env::temp_dir().join(format!("traka-failclosed-{}", std::process::id()));
+        let codex = home.join(".codex/sessions");
+        let agy = home.join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::create_dir_all(&agy).unwrap();
+        std::fs::write(codex.join("rollout-bad.jsonl.zst"), b"not zstd").unwrap();
+        std::fs::write(agy.join("bad.db"), b"not sqlite, just bytes long enough to fill a header page").unwrap();
+        let db_path = home.join("trace.db");
+        let conn = open_db(&db_path).unwrap();
+        // A session indexed earlier from the same codex file must survive a failed re-read.
+        conn.execute("INSERT INTO sessions (id, harness) VALUES ('codex:rollout-bad', 'codex')", []).unwrap();
+        conn.execute("INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok, cache_write_5m_tok,
+            cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est) VALUES ('codex:rollout-bad', 0, 'codex', 1, 0, 0, 0, 0, 0, 0, 0)", []).unwrap();
+        drop(conn);
+        cmd_sync(&home, &db_path, false).unwrap();
+        let conn = open_db(&db_path).unwrap();
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM sessions WHERE id='' OR id LIKE 'agy:%'"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM turns WHERE session_id='codex:rollout-bad'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM files"), 0);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }
