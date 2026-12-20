@@ -824,7 +824,7 @@ const SECRET_NAMES: &[&str] = &["PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "T
 /// `env_style`: the key was written in upper case, where `SESSION_TOKEN` is a credential.
 fn names_secret(key: &str, env_style: bool) -> bool {
     const WORDS: &[&str] = &["PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "CREDENTIAL", "PRIVATE_KEY", "API_KEY", "APIKEY",
-        "AUTH_TOKEN", "ACCESS_TOKEN", "REFRESH_TOKEN"];
+        "AUTH_TOKEN", "ACCESS_TOKEN", "REFRESH_TOKEN", "API_TOKEN"];
     // Tokens named after the providers `scrub_tokens` knows by prefix (`GH_TOKEN`, `NPM_TOKEN`).
     const PROVIDERS: &[&str] = &["GH", "GITHUB", "GITLAB", "NPM", "HF", "HUGGINGFACE", "OPENAI", "ANTHROPIC", "XAI", "GROQ",
         "SENDGRID", "STRIPE", "SLACK", "AWS", "GOOGLE", "GEMINI"];
@@ -2114,6 +2114,17 @@ mod tests {
             assert!(!red && out == big, "{unit:?} changed");
             let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
             assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
+        }
+    }
+
+    #[test]
+    fn scrubs_short_values_under_api_token() {
+        for (input, leak) in [("api_token: hunter22", "hunter22"), ("\"api_token\": \"Zx9kQ2mL7vB\"", "Zx9kQ2mL7vB"), ("api_token: &pw S3cr3t!x", "S3cr3t!x")] {
+            let (clean, red) = scrub_secrets(input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+        for keep in ["api_token: 123456", "api_token: required", "api_token: true", "api_token: ${API_TOKEN}"] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
         }
     }
 
