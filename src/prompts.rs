@@ -679,7 +679,8 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
     // is a type or expression, not a credential. Env-style and `*_PASSWORD`-style keys are not loosened.
     let quoted = line[..at].ends_with(['"', '\'']);
     // A raw `Authorization` token can be all letters, so there only calls, generics and indexing count as code.
-    let code = looks_like_code(bare) && (!upper.ends_with("AUTHORIZATION") || bare.contains(['(', '<', '[']));
+    let more = !line[at + val.len()..].trim().is_empty();
+    let code = looks_like_code(bare, more) && (!upper.ends_with("AUTHORIZATION") || bare.contains(['(', '<', '[']));
     if code && !quoted && !env_style && SECRET_NAMES.contains(&upper.as_str()) && !suffixes.iter().any(|s| upper.ends_with(s)) {
         return None;
     }
@@ -706,15 +707,47 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
     Some((at, at + val.len()))
 }
 
-/// `a.b.c`, `hashedPassword`, `String!`, `!vault`, or a path followed by `(`, `<` or `[`: letters, `_` and `.` only, no digit.
-fn looks_like_code(v: &str) -> bool {
-    let v = v.strip_prefix('!').unwrap_or(v);
+/// Code, not a credential: a name of camelCase, snake_case or CONSTANT words, or a dotted path of them (`hashedPassword`,
+/// `req.body.pw`, `RULES.a.b`); that name called or indexed (`secrets.token_hex(8)`), or `parts[0]`; any word called, typed or indexed
+/// with a name or nothing (`f()`, `Option<String>`); `String!`, `token!` (TypeScript, more code after); `!vault |` (YAML).
+/// A single word with a digit argument (`Secret(99)`, `hunter[22]`), mixed-up case (`xKqPzRtL`) or `Welcome!` is a password.
+fn looks_like_code(v: &str, more: bool) -> bool {
+    if let Some(tag) = v.strip_prefix('!') {
+        return more && !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphabetic());
+    }
     let (path, rest) = v.split_at(v.find(|c: char| !(c.is_ascii_alphabetic() || matches!(c, '_' | '.'))).unwrap_or(v.len()));
-    !path.is_empty()
-        && !path.starts_with('.')
-        && !path.ends_with('.')
-        && !path.contains("..")
-        && (rest.is_empty() || rest == "!" || rest.starts_with(['(', '<', '[']))
+    if path.is_empty() || path.split('.').any(str::is_empty) {
+        return false;
+    }
+    // Every upper-case letter starts a word (`accessToken`), or the word is a CONSTANT in a path or with `_`.
+    let word = |s: &str| {
+        s.bytes().enumerate().all(|(i, a)| !a.is_ascii_uppercase() || s.as_bytes().get(i + 1).is_some_and(u8::is_ascii_lowercase))
+            || (!s.bytes().any(|b| b.is_ascii_lowercase()) && (path.contains('.') || s.contains('_')))
+    };
+    let name = path.split('.').all(word) && (path.contains(['.', '_']) || path.bytes().skip(1).any(|b| b.is_ascii_uppercase()));
+    let Some(open) = rest.chars().next() else { return name };
+    if open == '!' {
+        let ts = more && path.starts_with(|c: char| c.is_ascii_lowercase());
+        return rest == "!" && (ts || ["String", "Int", "Float", "Boolean", "ID"].contains(&path));
+    }
+    let close = match open {
+        '(' => ')',
+        '<' => '>',
+        '[' => ']',
+        _ => return false,
+    };
+    let inner = &rest[1..];
+    let arg = &inner[..inner.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(inner.len())];
+    // `bare` has its trailing `)` / `]` trimmed, so `randomUUID()` arrives as `randomUUID(`.
+    match arg.bytes().next() {
+        None => inner.is_empty() || inner.starts_with([close, '"', '\'', '[', '{']),
+        // `parts[0]` is code; `hunter[22]` and `Secret(99)` are passwords.
+        Some(b) if b.is_ascii_digit() => {
+            arg.bytes().all(|b| b.is_ascii_digit())
+                && (name || (open == '[' && arg.len() == 1 && path.starts_with(|c: char| c.is_ascii_lowercase())))
+        }
+        Some(_) => !arg.bytes().any(|b| b.is_ascii_digit()),
+    }
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -1625,6 +1658,16 @@ mod tests {
             "password: !vault |",
             "  cookie: cookieHeaderFromJar,",
             "  token: jwt.sign(payload, SECRET),",
+            // Seen in real traces during the Dec 20 replay.
+            "    secret: RULES.shows.private.cost }",
+            "    token = secrets.token_hex(8)",
+            "const secret = randomBytes(32);",
+            "  const token = createToken(32);",
+            "Filter({ doc: doc!, page: page!, token: token! });",
+            "  token: GITHUB_TOKEN",
+            "    token = get_secret([\"GH_APP_TOKEN\"], cache)",
+            "    const token=parts[1];",
+            "dict(secret=argv[1], other=1)",
         ] {
             assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
         }
@@ -1640,6 +1683,27 @@ mod tests {
             ("secret: a1.b2.c3d4e5", "a1.b2.c3d4e5"),
             ("password: P@ss(w0rd", "P@ss(w0rd"),
             ("authorization: abcdefghijklmnop", "abcdefghijklmnop"),
+            // Branch review 4 T1: human passwords that read as code on fa3e402.
+            ("password: Welcome!", "Welcome"),
+            ("password: Summer!", "Summer"),
+            ("password: MySecret!", "MySecret"),
+            ("password: !Welcome", "Welcome"),
+            ("password: Secret(99)", "Secret(99"),
+            ("password: hunter[22]", "hunter[22"),
+            ("password: Summer<2024>", "Summer<2024"),
+            ("password: Pass(w0rd!", "Pass(w0rd"),
+            ("secret: abc[123]xyz", "abc[123]xyz"),
+            ("token: Abc(DefGhiJkl123456", "DefGhiJkl123456"),
+            ("token: Key<A1B2C3D4E5F6G7H8>", "A1B2C3D4E5F6G7H8"),
+            // Random letters with no digit by chance, and a single long word.
+            ("token: xKqPzRtLmNvBwYcD", "xKqPzRtLmNvBwYcD"),
+            ("secret: QWERTYUIOPASDFGH", "QWERTYUIOPASDFGH"),
+            ("cookie: abcDEF.ghiJKL.mnoPQR", "abcDEF"),
+            ("password: correcthorsebattery", "correcthorsebattery"),
+            ("token: aBcDeFgHiJkLmNoP,", "aBcDeFgHiJkLmNoP"),
+            ("password: welcome!", "welcome"),
+            ("token: GITHUBTOKENVALUEX", "GITHUBTOKENVALUEX"),
+            ("token: Abc(12345678abcdef", "12345678abcdef"),
         ] {
             let (clean, red) = scrub_secrets(input);
             assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
