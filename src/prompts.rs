@@ -394,25 +394,39 @@ fn is_tok_byte(b: u8) -> bool {
 }
 
 fn scrub_tokens(s: &str) -> (String, bool) {
-    const PREFIXES: &[(&str, usize)] = &[
-        ("sk-ant-", 24),
-        ("sk-proj-", 24),
-        ("sk-live-", 24),
-        ("sk-test-", 24),
-        ("sk-", 28),
-        ("github_pat_", 24),
-        ("ghp_", 20),
-        ("gho_", 20),
-        ("ghu_", 20),
-        ("ghs_", 20),
-        ("ghr_", 20),
-        ("xoxb-", 20),
-        ("xoxp-", 20),
-        ("xoxa-", 20),
-        ("xoxr-", 20),
-        ("AIza", 30),
-        ("AKIA", 20),
-        ("eyJ", 36),
+    // (prefix, min total length, token is one alphanumeric run; non-AWS ones also need a digit).
+    // The strict body keeps identifiers like `npm_package_version` or `hf_hub_download` intact.
+    const PREFIXES: &[(&str, usize, bool)] = &[
+        ("sk-ant-", 24, false),
+        ("sk-proj-", 24, false),
+        ("sk-live-", 24, false),
+        ("sk-test-", 24, false),
+        ("sk-", 28, false),
+        ("sk_live_", 24, true),
+        ("sk_test_", 24, true),
+        ("rk_live_", 24, true),
+        ("rk_test_", 24, true),
+        ("whsec_", 32, true),
+        ("npm_", 36, true),
+        ("hf_", 30, true),
+        ("glpat-", 26, false),
+        ("xai-", 40, true),
+        ("gsk_", 40, true),
+        ("SG.", 60, false),
+        ("github_pat_", 24, false),
+        ("ghp_", 20, false),
+        ("gho_", 20, false),
+        ("ghu_", 20, false),
+        ("ghs_", 20, false),
+        ("ghr_", 20, false),
+        ("xoxb-", 20, false),
+        ("xoxp-", 20, false),
+        ("xoxa-", 20, false),
+        ("xoxr-", 20, false),
+        ("AIza", 30, false),
+        ("AKIA", 20, true),
+        ("ASIA", 20, true),
+        ("eyJ", 36, false),
     ];
 
     let bytes = s.as_bytes();
@@ -423,17 +437,22 @@ fn scrub_tokens(s: &str) -> (String, bool) {
         let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         let mut matched_end = None;
         if prev_ok {
-            for &(pref, min_len) in PREFIXES {
+            for &(pref, min_len, alnum_body) in PREFIXES {
                 if bytes[i..].starts_with(pref.as_bytes()) {
                     let mut j = i + pref.len();
-                    while j < bytes.len() && is_tok_byte(bytes[j]) {
+                    let in_tok = |b: u8| if alnum_body { b.is_ascii_alphanumeric() } else { is_tok_byte(b) };
+                    while j < bytes.len() && in_tok(bytes[j]) {
                         j += 1;
                     }
                     let tok = &s[i..j];
                     let ok = if pref == "eyJ" {
                         tok.len() >= min_len && tok.matches('.').count() == 2 && tok.split('.').all(|seg| seg.len() >= 10)
-                    } else if pref == "AKIA" {
-                        tok.len() == 20 && tok[4..].bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                    } else if pref == "AKIA" || pref == "ASIA" {
+                        tok.len() == 20
+                            && tok[4..].bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                            && (pref == "AKIA" || tok.bytes().any(|c| c.is_ascii_digit()))
+                    } else if alnum_body {
+                        tok.len() >= min_len && tok.bytes().any(|c| c.is_ascii_digit())
                     } else {
                         tok.len() >= min_len
                     };
@@ -466,6 +485,10 @@ fn scrub_auth_headers(s: &str) -> (String, bool) {
         let scheme = if bytes[i..].get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"bearer ")) {
             Some(7)
         } else if bytes[i..].get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"basic ")) {
+            Some(6)
+        } else if bytes[i..].get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"token "))
+            && s[..i].trim_end().to_ascii_lowercase().ends_with("authorization:")
+        {
             Some(6)
         } else {
             None
@@ -556,7 +579,10 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
         Some(q @ ('"' | '\'')) => (at + 1, val[1..].split(q).next().unwrap_or_default()),
         _ => (at, val.split(char::is_whitespace).next().unwrap_or_default()),
     };
-    if val.len() < 12
+    // Short values (6-11 bytes) count only with a digit or symbol, so `sort_key: created_at` stays.
+    // shortcut: a short all-letter password is missed, add a dictionary check if that shows up.
+    let short_secret = val.len() >= 6 && val.bytes().any(|b| b.is_ascii_digit() || b"!@#%^&*+/=?~".contains(&b));
+    if (val.len() < 12 && !short_secret)
         || val.starts_with('[')
         || val.starts_with('<')
         || val.starts_with('$')
@@ -1327,6 +1353,47 @@ mod tests {
             assert!(!clean.contains(leak), "{leak} leaked: {clean}");
         }
         assert!(clean.contains("DEBUG=1") && clean.contains("\"env\":\"prod\"") && clean.ends_with("\" # local"));
+    }
+
+    #[test]
+    fn scrubs_short_values_and_more_token_prefixes() {
+        // Fake tokens built here; none is a real credential.
+        let body = "a1B2c3D4e5".repeat(6);
+        let tokens = [
+            format!("sk_live_{}", &body[..24]),
+            format!("rk_live_{}", &body[..24]),
+            format!("whsec_{}", &body[..32]),
+            format!("npm_{}", &body[..36]),
+            format!("hf_{}", &body[..34]),
+            format!("glpat-{}", &body[..20]),
+            format!("xai-{}", &body[..48]),
+            format!("gsk_{}", &body[..52]),
+            format!("SG.{}.{}", &body[..22], &body[..43]),
+            format!("ASIA{}", "Q7".repeat(8)),
+        ];
+        for tok in &tokens {
+            let (clean, red) = scrub_secrets(&format!("token {tok}. done"));
+            assert!(red && !clean.contains(tok.as_str()), "{tok} leaked: {clean}");
+        }
+        let auth = format!("Authorization: Token {}", &body[..20]);
+        assert!(!scrub_secrets(&auth).0.contains(&body[..20]), "Token auth header leaked");
+        for short in ["DB_PASSWORD=hunter22", "api_key: \"Zx9!kq\"", "GH_TOKEN=Ab3dEf9h"] {
+            let (clean, red) = scrub_secrets(short);
+            assert!(red && clean.contains("[REDACTED]"), "short secret leaked: {clean}");
+        }
+
+        // Ordinary words, identifiers and git hashes stay as written.
+        for keep in [
+            "primary_key: created_at",
+            "sort_key: user_id and MAX_TOKENS=4096",
+            "commit 1b8bb1b9794f9f35a56a77f7d179b2accb268bd6 fixed it",
+            "run npm_package_version and hf_hub_download_with_retries_here",
+            "the token expiration_handling_logic_is_wrong here",
+            "ASIAPACIFICREGIONSXY and sk_live_mode_enabled_for_users",
+            "password: required",
+        ] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
+        }
     }
 
     #[test]
