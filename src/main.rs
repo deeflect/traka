@@ -293,11 +293,12 @@ fn cmd_sync(home: &Path, db_path: &Path, full: bool) -> Result<(), String> {
     let log_errs = codex::ingest_codex_logs(&conn, home);
     let db_bytes = std::fs::metadata(db_path).map_or(0, |m| m.len());
     println!(
-        "sync: indexed {} file(s), +{prompt_count} prompt(s), skipped {skipped} unchanged, +{} quota, +{} t3 ({} session(s)), +{guards} guard(s), +{compacts} compact(s), +{log_errs} codex log err(s) in {:.2}s (db {})",
+        "sync: indexed {} file(s), +{prompt_count} prompt(s), skipped {skipped} unchanged, +{} quota, +{} t3 ({} session(s), {} bad line(s) skipped), +{guards} guard(s), +{compacts} compact(s), +{log_errs} codex log err(s) in {:.2}s (db {})",
         items.len(),
         quota_added + t3_stats.quota,
         t3_stats.events,
         t3_stats.sessions,
+        t3_stats.skipped,
         started.elapsed().as_secs_f64(),
         compress::fmt_bytes(db_bytes),
     );

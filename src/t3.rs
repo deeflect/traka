@@ -129,6 +129,7 @@ pub struct T3IngestStats {
     pub events: usize,
     pub quota: usize,
     pub sessions: usize,
+    pub skipped: usize,
 }
 
 const ROTATE_BYTES: u64 = 50 * 1024 * 1024;
@@ -341,10 +342,23 @@ fn index_reader(tx: &Transaction, path: &Path, id: &str, mtime_ms: i64,
                 if mtime_ms == -1 { return Err("incomplete line in sealed T3 archive".into()); }
                 break;
             }
-            let v: Value = serde_json::from_slice(&line)
-                .map_err(|e| format!("invalid T3 event at {} byte {offset}: {e}", path.display()))?;
-            let event = v.get("event").and_then(Value::as_str).ok_or("missing T3 event name")?;
+            let at = offset;
             offset += line.len() as u64;
+            if line.trim_ascii().is_empty() { continue; }
+            // A torn or foreign line must not hold back every committed line after it.
+            let v: Value = match serde_json::from_slice(&line) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("traka: skipped invalid T3 event at {} byte {at}: {e}", path.display());
+                    stats.skipped += 1;
+                    continue;
+                }
+            };
+            let Some(event) = v.get("event").and_then(Value::as_str) else {
+                eprintln!("traka: skipped T3 event without a name at {} byte {at}", path.display());
+                stats.skipped += 1;
+                continue;
+            };
             let ts_ms = v.get("ts").and_then(Value::as_str).and_then(parse_ts_ms).unwrap_or(indexed_at);
             let props = v.get("properties").and_then(Value::as_object);
             let raw_driver = props
@@ -928,7 +942,7 @@ mod tests {
         fs::write(&log_path, &batch1).unwrap();
 
         let s1 = ingest_path(&mut conn, &log_path, false, None).unwrap();
-        assert_eq!(s1, T3IngestStats { events: 4, quota: 1, sessions: 1 });
+        assert_eq!(s1, T3IngestStats { events: 4, quota: 1, sessions: 1, skipped: 0 });
         // Second call with unchanged file is a no-op.
         let s2 = ingest_path(&mut conn, &log_path, false, None).unwrap();
         assert_eq!(s2, T3IngestStats::default());
@@ -961,7 +975,7 @@ mod tests {
         drop(f);
 
         let s3 = ingest_path(&mut conn, &log_path, false, None).unwrap();
-        assert_eq!(s3, T3IngestStats { events: 1, quota: 0, sessions: 1 });
+        assert_eq!(s3, T3IngestStats { events: 1, quota: 0, sessions: 1, skipped: 0 });
 
         // Verify turns: only 2 grok turns (0 claude turns), with accurate uncached input_tok + gap_ms.
         let turns: Vec<(String, i64, i64, Option<i64>, f64)> = {
@@ -1013,5 +1027,22 @@ mod tests {
 
         drop(conn);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_line_is_skipped_and_later_events_still_ingest() {
+        let dir = std::env::temp_dir().join(format!("traka-poison-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("t3-events.ndjson");
+        let mut db = open_db(&dir.join("trace.db")).unwrap();
+        fs::write(&live, b"{\"event\":\"first\"}\n{\"event\":\"torn\n\n{\"no_event\":1}\n{\"event\":\"second\"}\n{\"event\":\"third\"}\n").unwrap();
+        let stats = ingest_path(&mut db, &live, false, None).unwrap();
+        assert_eq!((stats.events, stats.skipped), (3, 2));
+        assert_eq!(db.query_row("SELECT group_concat(event) FROM t3_events", [], |r| r.get::<_, String>(0)).unwrap(),
+            "first,second,third");
+        assert_eq!(db.query_row("SELECT size_bytes FROM files WHERE harness='t3'", [], |r| r.get::<_, u64>(0)).unwrap(),
+            fs::metadata(&live).unwrap().len());
+        assert_eq!(ingest_path(&mut db, &live, false, None).unwrap(), T3IngestStats::default());
+        fs::remove_dir_all(dir).unwrap();
     }
 }
