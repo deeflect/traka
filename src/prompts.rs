@@ -535,7 +535,8 @@ fn scrub_tokens(s: &str) -> (String, bool) {
                 }
             }
         }
-        if prev_ok && matched_end.is_none() {
+        // `api.telegram.org/bot<token>/sendMessage`: the bot token follows `/bot` with no break.
+        if (prev_ok || bytes[..i].ends_with(b"/bot")) && matched_end.is_none() {
             matched_end = vendor_shape_end(bytes, i);
         }
         if let Some(end) = matched_end {
@@ -638,7 +639,7 @@ fn scrub_url_creds(s: &str) -> (String, bool) {
         let auth_end = rest.find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>')).unwrap_or(rest.len());
         let auth = &rest[..auth_end];
         if let Some(at) = auth.rfind('@') {
-            if auth[..at].contains(':') && !auth[..at].contains("[REDACTED") {
+            if auth[..at].split_once(':').is_some_and(|(_, pass)| !pass.contains("[REDACTED") || glued_marker(pass)) {
                 out.push_str("[REDACTED]@");
                 out.push_str(&auth[at + 1..]);
                 redacted = true;
@@ -749,13 +750,6 @@ fn scrub_cli_flags(s: &str) -> (String, bool) {
             }
             .filter(|e| rest[*e..].starts_with(char::is_whitespace) || *e == rest.len())
             .unwrap_or_else(|| rest.find(char::is_whitespace).unwrap_or(rest.len()));
-            // `--token="p@ss w0rd"`: a quote right after the first `=` runs to its closing quote. Linear: each search
-            // stops at the next quote of its kind, which no earlier word's search passed.
-            let eq = rest[..end].find('=').map(|e| e + 1).filter(|&e| rest[e..].starts_with(['"', '\'']));
-            let end = eq
-                .and_then(|e| rest[e + 1..].find(&rest[e..e + 1]).map(|c| e + c + 2))
-                .filter(|&c| c > end && (c == rest.len() || rest[c..].starts_with(char::is_whitespace)))
-                .unwrap_or(end);
             words.push((i, i + end));
             i += end;
         }
@@ -781,7 +775,21 @@ fn scrub_cli_flags(s: &str) -> (String, bool) {
                 words.get(n + 1).map(|&v| inner(v))
             } else if let Some(f) = t.split_once('=').map(|(f, _)| f).filter(|f| LONG.contains(f)) {
                 // `--token=X`: the `=` form is not caught by the key=value rule for every flag name.
-                Some(inner((w.0 + f.len() + 1, w.1)))
+                let v = w.0 + f.len() + 1;
+                // `--token="p@ss w0rd"`: an open quote runs to its closing quote past the word. Words stay split, so the
+                // words inside still get their own checks. Linear: each search stops at the next quote of its kind.
+                let q = &line[v..w.1][..line[v..w.1].starts_with(['"', '\'']) as usize];
+                let close = (!q.is_empty() && !(w.1 - v >= 2 && line[..w.1].ends_with(q)))
+                    .then(|| line[v + 1..].find(q).map(|c| v + 1 + c))
+                    .flatten()
+                    // The value must run past this word; after its closing quote a backtick, call or command may end too:
+                    // `` `tool --token="a b"` ``. A one-word value keeps the word as it was.
+                    .filter(|&c| {
+                        c >= w.1
+                            && (c + 1 == line.len()
+                                || line[c + 1..].starts_with(|ch: char| ch.is_whitespace() || matches!(ch, '`' | ')' | ';' | '|' | '&' | '"' | '\'')))
+                    });
+                Some(close.map_or_else(|| inner((v, w.1)), |c| ((v + 1, c), false)))
             } else if pass_arg && t == "-p" {
                 words.get(n + 1).map(|&v| (inner(v).0, true))
             } else if (mysql || pass_arg) && t.len() > 2 && t.starts_with("-p") && !t.starts_with("--") {
@@ -791,6 +799,10 @@ fn scrub_cli_flags(s: &str) -> (String, bool) {
             };
             let Some(((a, b), explicit)) = value else { continue };
             let v = &line[a..b];
+            if glued_marker(v) {
+                hits.push((a, b));
+                continue;
+            }
             if v.is_empty() || v.starts_with(['-', '$', '<', '[', '{', '(', '/', '~', '.', '\\']) || v.contains("[REDACTED") {
                 continue;
             }
@@ -806,6 +818,11 @@ fn scrub_cli_flags(s: &str) -> (String, bool) {
         }
         let mut copied = 0;
         for (a, b) in hits {
+            // A word inside a quoted `--token="…"` value is already covered.
+            if a < copied {
+                copied = copied.max(b);
+                continue;
+            }
             out.push_str(&line[copied..a]);
             out.push_str("[REDACTED]");
             copied = b;
@@ -882,6 +899,14 @@ fn secret_value_from(line: &str, sep: usize, suffixes: &[&str], skip_tag: bool) 
     {
         return None;
     }
+    // Under a weak name only a short word counts: read at most 128 bytes past the separator, so `{pass:{pass:…` stays linear.
+    if weak {
+        let v = line[sep + 1..].trim_start().as_bytes();
+        let q = v.first().copied().filter(|c| matches!(c, b'"' | b'\''));
+        if v.len() > 129 && !v.iter().skip(q.is_some() as usize).take(129).any(|&b| q.map_or(b.is_ascii_whitespace(), |q| b == q)) {
+            return None;
+        }
+    }
     let val = line[sep + 1..].trim_start();
     let at = line.len() - val.len();
     let (at, val) = if skip_tag { skip_yaml_tag(line, at, val) } else { (at, val) };
@@ -910,7 +935,11 @@ fn secret_value_from(line: &str, sep: usize, suffixes: &[&str], skip_tag: bool) 
         }
     };
     let bare = val.trim_end_matches([',', ';', '}', ']', ')']);
-    if bare.parse::<f64>().is_ok() || matches!(bare, "true" | "false") || val.contains("[REDACTED") {
+    // After a skipped `&anchor` the marker is the value, and the anchor may be the password: cover them together.
+    if val.contains("[REDACTED") {
+        return (skip_tag || glued_marker(val)).then_some((at, at + val.len()));
+    }
+    if bare.parse::<f64>().is_ok() || matches!(bare, "true" | "false") {
         return None;
     }
     let env_style = !key.bytes().any(|b| b.is_ascii_lowercase());
@@ -924,8 +953,14 @@ fn secret_value_from(line: &str, sep: usize, suffixes: &[&str], skip_tag: bool) 
     if weak
         && (code
             || val.contains(char::is_whitespace)
-            || val.starts_with(['/', '~', '.', '$', '`', '-', '+', '{', '%', '*', '('])
-            || !val.bytes().any(|b| b.is_ascii_digit() || b"!@#%^&*+/=?~".contains(&b)))
+            || val.starts_with(['/', '~', '.', '$', '`', '-', '+', '{', '%', '*', '(', '!', '&'])
+            || !val.bytes().any(|b| b.is_ascii_digit() || b"!@#%^&*+/=?~".contains(&b))
+            // Unquoted: not a list, call, path or name (`"pass":true,…`, `12/40`, `test_x_1`), not a date or version, and after
+            // `pass:` nothing but a comment may follow (`Pass: index9 looks fine`).
+            || (!quoted
+                && (bare.contains([',', '/', '\\', '_', '(', '[', '{', ':', '"', '\''])
+                    || !bare.trim_start_matches(['v', 'V']).bytes().any(|b| b.is_ascii_alphabetic())
+                    || (upper == "PASS" && more && !line[at + val.len()..].trim_start().starts_with('#')))))
     {
         return None;
     }
@@ -953,6 +988,16 @@ fn secret_value_from(line: &str, sep: usize, suffixes: &[&str], skip_tag: bool) 
         return None;
     }
     Some((at, at + val.len()))
+}
+
+/// An earlier pass hid only part of this value (`AKIA…:secret`, `x.SK….y`), so a later pass must hide the rest with it
+/// instead of skipping it. `"[REDACTED]",` and `Bearer [REDACTED]` (a scheme word) are already whole.
+fn glued_marker(v: &str) -> bool {
+    let v = v.trim_matches(['"', '\'', '`', ',', ';', ')', '}']);
+    // After `[REDACTED]@` comes a host, after `[REDACTED]&` the next query pair: not more of the secret.
+    let v = v.find("]@").or_else(|| v.find("]&")).map_or(v, |e| &v[..=e]);
+    let rest = v.strip_suffix("[REDACTED]").or_else(|| v.strip_suffix("[REDACTED_KEY]")).map(str::trim_end);
+    v.contains("[REDACTED") && !rest.is_some_and(|r| r.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
 /// Code, not a credential: a name of camelCase, snake_case or CONSTANT words, or a dotted path of them (`hashedPassword`,
@@ -2157,11 +2202,21 @@ mod tests {
             "overlay=0:0:eof_action=pass:enable='lt(t,2)'",
             "pass: 3",
             "pwd: hunter22 is the default in the docs",
+            "PASS: 268/302",
+            "pass: 2026-11-09",
+            "pass: v8.11.4",
+            "PASS: test_case_70",
+            "Pass: index9 looks fine",
+            "pwd=bloom7/item",
+            "{\"name\":\"a\",\"pass\":true,\"ms\":1}",
+            "return {pass:a.length===3,count:2}",
+            "  pass: !failed.length,",
+            "fn f(&self, pass: &RenderPass) {",
             "{ok ? 'PASS' : data.grade?.buildSuccess === false ? 'FAIL' : '-'}",
         ] {
             assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
         }
-        for unit in ["pass:", ", pass: a1", "?pwd=", " ;pwd=x1"] {
+        for unit in ["pass:", ", pass: a1", "?pwd=", " ;pwd=x1", "{pass:", "{pwd=", ";pwd=$", "{\"pass\":{", ",pass:function(){}"] {
             let big = unit.repeat(100_000 / unit.len());
             let start = std::time::Instant::now();
             scrub_secrets(&big);
@@ -2208,6 +2263,18 @@ mod tests {
             let (clean, red) = scrub_secrets(input);
             assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
         }
+        // Joining the quoted words must not hide a flag inside another quoted string from its own check.
+        for (input, leak) in [
+            ("ARGS=\"--user admin --password hunter22\" ./run.sh", "hunter22"),
+            ("tool --token=\"$X --password hunter22\"", "hunter22"),
+            ("tool --token=\"p@ss --password hunter22\" -v", "hunter22"),
+            ("run `tool --token=\"p@ss w0rd\"` now", "w0rd"),
+            ("sh(\"tool --token='p@ss w0rd'\");", "w0rd"),
+            ("tool --token=\"p@ss w0rd\"; echo ok", "w0rd"),
+        ] {
+            let (clean, red) = scrub_secrets(input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
         for keep in ["tool --token=\"$GH_TOKEN\" --name=\"my app\"", "x --title=\"a b c\" --token=\"${{ secrets.T }}\""] {
             assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
         }
@@ -2220,6 +2287,15 @@ mod tests {
             let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
             assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
         }
+    }
+
+    #[test]
+    fn scrubs_a_telegram_token_in_the_bot_api_url() {
+        // Fake value built here; not a real credential.
+        let tok = format!("8012235385:AA{}", "Qk3Lm9Zt2Xv".repeat(3));
+        let (clean, red) = scrub_secrets(&format!("curl https://api.telegram.org/bot{tok}/sendMessage"));
+        assert!(red && clean == "curl https://api.telegram.org/bot[REDACTED]/sendMessage", "{clean}");
+        assert_eq!(scrub_secrets("see /bot12345678:Abort now"), ("see /bot12345678:Abort now".to_string(), false));
     }
 
     #[test]
@@ -2271,5 +2347,34 @@ mod tests {
             let limit = if cfg!(debug_assertions) { 1000 } else { 100 };
             assert!(took.as_millis() < limit, "{unit:?} took {took:?}");
         }
+    }
+
+    #[test]
+    fn a_token_inside_a_value_does_not_shield_the_rest() {
+        // Fake values built here; none is a real credential.
+        let akid = format!("AKIA{}", "Q7X9Z1B8".repeat(2));
+        let rest = "Zx9kQ2mL7vB".repeat(4);
+        let sid = format!("SK{}", "0f1e2d3c".repeat(4));
+        for (input, leak) in [
+            (format!("AWS_SECRET={akid}:{rest}"), rest.as_str()),
+            (format!("password: abc9.{sid}.xyz7"), "abc9"),
+            (format!("tool --password abc9.{sid}.xyz7"), "abc9"),
+            (format!("psql postgres://app:abc9.{sid}.xyz7@db/x"), "abc9"),
+            (format!("x_api_token=\"{akid}:\t{rest}\""), rest.as_str()),
+            (format!("password: \"abc9\u{a0}{sid}\""), "abc9"),
+            (format!("password: &Xy7kL9pQ {sid}"), "Xy7kL9pQ"),
+        ] {
+            let (clean, red) = scrub_secrets(&input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
+        // A value that is only the marker, or a scheme and the marker, stays as it is.
+        assert_eq!(scrub_secrets(&format!("api_key: \"{sid}\"")).0, "api_key: \"[REDACTED]\"");
+        assert_eq!(scrub_secrets(&format!("see key={akid}&x=1")).0, "see key=[REDACTED]&x=1");
+        let bearer = format!("Bearer ghp_{}", "Ab3".repeat(10));
+        assert_eq!(scrub_secrets(&format!("  Authorization: \"{bearer}\",")).0, "  Authorization: \"Bearer [REDACTED]\",");
+        assert_eq!(scrub_secrets(&format!("git clone https://dee:ghp_{}@github.com/x", "Ab3".repeat(10))).0, "git clone https://dee:[REDACTED]@github.com/x");
+        let pat = format!("ghp_{}", "Ab3".repeat(10));
+        assert_eq!(scrub_secrets(&format!("https://x-access-token:{pat}@github.com/o/r")).0, "https://x-access-token:[REDACTED]@github.com/o/r");
+        assert_eq!(scrub_secrets(&format!("/v1?api_key={pat}&env=dev")).0, "/v1?api_key=[REDACTED]&env=dev");
     }
 }
