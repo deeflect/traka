@@ -386,6 +386,11 @@ pub fn scrub_secrets(input: &str) -> (String, bool) {
     out = s5;
     redacted |= r5;
 
+    // 6. `curl -u user:pass` / `--user user:pass`.
+    let (s6, r6) = scrub_cli_user(&out);
+    out = s6;
+    redacted |= r6;
+
     (out, redacted)
 }
 
@@ -564,23 +569,74 @@ fn scrub_kv_secrets(s: &str) -> (String, bool) {
     (out, redacted)
 }
 
+/// Password of `curl -u user:pass` and `--user user:pass` / `--user=user:pass`.
+fn scrub_cli_user(s: &str) -> (String, bool) {
+    let mut out = String::with_capacity(s.len());
+    let mut redacted = false;
+    for (idx, line) in s.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let mut copied = 0;
+        // `-u` only after `curl`, so `docker run -u 1000:1000` and `sort -u a:b` stay.
+        let flags: &[&str] = if line.contains("curl") { &[" --user=", " --user ", " -u "] } else { &[" --user=", " --user "] };
+        for flag in flags {
+            let mut from = copied;
+            while let Some(rel) = line[from..].find(flag) {
+                let mut at = from + rel + flag.len();
+                let quote = line[at..].chars().next().filter(|c| matches!(c, '"' | '\''));
+                at += quote.map_or(0, |q| q.len_utf8());
+                let end = at + match quote {
+                    Some(q) => line[at..].find(q),
+                    None => line[at..].find(char::is_whitespace),
+                }
+                .unwrap_or(line.len() - at);
+                from = end;
+                let Some(colon) = line[at..end].find(':') else { continue };
+                let pass = &line[at + colon + 1..end];
+                if pass.is_empty() || pass.starts_with("[REDACTED") || pass.parse::<f64>().is_ok() {
+                    continue;
+                }
+                out.push_str(&line[copied..at + colon + 1]);
+                out.push_str("[REDACTED]");
+                copied = end;
+                redacted = true;
+            }
+        }
+        out.push_str(&line[copied..]);
+    }
+    (out, redacted)
+}
+
+/// Whole key names that hold a secret (`password`, `x-api-key` after `-` → `_`, `PGPASSWORD`).
+const SECRET_NAMES: &[&str] = &["PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "TOKEN", "API_KEY", "APIKEY", "AUTHORIZATION",
+    "PROXY_AUTHORIZATION", "COOKIE", "SET_COOKIE", "PGPASSWORD", "MYSQL_PWD"];
+
 /// An upper-case key that clearly holds a secret, not just any `*_KEY` / `*_TOKEN` (`cache_key`, `next_token`).
-fn names_secret(key: &str) -> bool {
+/// `env_style`: the key was written in upper case, where `SESSION_TOKEN` is a credential.
+fn names_secret(key: &str, env_style: bool) -> bool {
     const WORDS: &[&str] = &["PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "CREDENTIAL", "PRIVATE_KEY", "API_KEY", "APIKEY",
         "AUTH_TOKEN", "ACCESS_TOKEN", "REFRESH_TOKEN"];
     // Tokens named after the providers `scrub_tokens` knows by prefix (`GH_TOKEN`, `NPM_TOKEN`).
     const PROVIDERS: &[&str] = &["GH", "GITHUB", "GITLAB", "NPM", "HF", "HUGGINGFACE", "OPENAI", "ANTHROPIC", "XAI", "GROQ",
         "SENDGRID", "STRIPE", "SLACK", "AWS", "GOOGLE", "GEMINI"];
     let provider = key.strip_suffix("_TOKEN").or_else(|| key.strip_suffix("_KEY"));
-    WORDS.iter().any(|w| key.contains(w)) || provider.is_some_and(|p| PROVIDERS.contains(&p))
+    WORDS.iter().any(|w| key.contains(w))
+        || provider.is_some_and(|p| PROVIDERS.contains(&p))
+        || SECRET_NAMES.contains(&key)
+        || (env_style && key.ends_with("_TOKEN"))
 }
 
 /// Byte range of the value after `sep` when the key just before it names a secret.
 fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usize)> {
     let left = line[..sep].trim_end().trim_end_matches(['"', '\'', '`']);
     let key = &left[left.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).len()..];
-    let upper = key.to_ascii_uppercase();
-    if !suffixes.iter().any(|s| upper.ends_with(s)) {
+    let upper = key.to_ascii_uppercase().replace('-', "_");
+    // Paging cursors and limits named like tokens.
+    const NOT_SECRET: &[&str] = &["NEXT_TOKEN", "PAGE_TOKEN", "CONTINUATION_TOKEN", "MAX_TOKEN"];
+    if NOT_SECRET.iter().any(|s| upper.ends_with(s))
+        || !(SECRET_NAMES.contains(&upper.as_str()) || suffixes.iter().any(|s| upper.ends_with(s)))
+    {
         return None;
     }
     let val = line[sep + 1..].trim_start();
@@ -588,14 +644,25 @@ fn secret_value(line: &str, sep: usize, suffixes: &[&str]) -> Option<(usize, usi
     // A quoted value runs to its closing quote, so `!@#` and spaces in passwords stay covered.
     let (at, val) = match val.chars().next() {
         Some(q @ ('"' | '\'')) => (at + 1, val[1..].split(q).next().unwrap_or_default()),
+        // `Authorization: Basic abc123` keeps its scheme word and redacts what follows.
+        _ if upper.ends_with("AUTHORIZATION")
+            && val.split_once(' ').is_some_and(|(w, _)| ["basic", "bearer", "token", "digest"].contains(&w.to_ascii_lowercase().as_str())) =>
+        {
+            let rest = val.split_once(' ').map_or("", |(_, r)| r).trim_start();
+            (line.len() - rest.len(), rest.split(char::is_whitespace).next().unwrap_or_default())
+        }
         _ => (at, val.split(char::is_whitespace).next().unwrap_or_default()),
     };
+    let bare = val.trim_end_matches([',', ';', '}', ']', ')']);
+    if bare.parse::<f64>().is_ok() || matches!(bare, "true" | "false") || val.contains("[REDACTED") {
+        return None;
+    }
     // Short values (6-11 bytes) count only with a digit or symbol and a key that names a secret,
     // so `partition_key=2024-12-19`, `max_token=128000` and `next_token: 1734567890` stay.
     // shortcut: a short all-letter password is missed, add a dictionary check if that shows up.
     let short_secret = val.len() >= 6
         && val.bytes().any(|b| b.is_ascii_digit() || b"!@#%^&*+/=?~".contains(&b))
-        && names_secret(&upper);
+        && names_secret(&upper, !key.bytes().any(|b| b.is_ascii_lowercase()));
     if (val.len() < 12 && !short_secret)
         || val.starts_with('[')
         || val.starts_with('<')
@@ -1436,6 +1503,20 @@ mod tests {
         ] {
             assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
         }
+        for keep in [
+            "next_token: 17345678901234567",
+            "page_token=eyJvZmZzZXQiOjEwMH0",
+            "continuation_token: c0ffee-cursor-0042",
+            "\"nextPageToken\": \"CAoQAA-page2xyz\"",
+            "max_tokens=128000 total_tokens: 4821 input_tokens: 1200 output_tokens: 3621",
+            "token_count: 9000 and tokens: 12345",
+            "token: 1734567890123",
+            "\"password\": true",
+            "NEXT_PAGE_TOKEN=abc123def456ghi",
+            "Set-Cookie: header handling",
+        ] {
+            assert_eq!(scrub_secrets(keep), (keep.to_string(), false), "over-redacted");
+        }
         // Short values under keys that do name a secret are still redacted.
         for short in [
             "DB_PASSWORD=hunter22", "api_key: \"Zx9!kq\"", "GH_TOKEN=Ab3dEf9h", "client_secret=s3cr3t!",
@@ -1447,6 +1528,37 @@ mod tests {
         }
         // AWS key ids use base32 after the prefix (A-Z, 2-7); this is AWS's documented example id.
         assert!(scrub_secrets(&format!("key {}IOSFODNN7EXAMPLE here", "AKIA")).1, "AWS key id leaked");
+    }
+
+    #[test]
+    fn scrubs_bare_dashed_header_and_env_secret_names() {
+        // (input, text that must not survive). Each leaked before Dec 19 round 3; `api_key`, `apikey`,
+        // `*_SECRET`, `*_PASSWORD` and `*_API_KEY` were already caught and stay covered above.
+        for (input, leak) in [
+            ("password: hunter2xyz99", "hunter2xyz99"),
+            ("{\"password\": \"hunter2xyz99\"}", "hunter2xyz99"),
+            ("passwd=s3cret!", "s3cret!"),
+            ("secret: Zq8vLm2pTx", "Zq8vLm2pTx"),
+            ("token=a1b2c3d4e5", "a1b2c3d4e5"),
+            ("x-api-key: ab12cd34", "ab12cd34"),
+            ("-H 'api-key: ab12cd34ef'", "ab12cd34ef"),
+            ("authorization: ab12cd34ef", "ab12cd34ef"),
+            ("Authorization: Basic dXNlcjpwYTE=", "dXNlcjpwYTE="),
+            ("Proxy-Authorization: Basic dXNlcjpwYTE=", "dXNlcjpwYTE="),
+            ("cookie: session=ab12cd", "ab12cd"),
+            ("Set-Cookie: sid=a1b2c3; Path=/", "a1b2c3"),
+            ("PGPASSWORD=hunter22 psql -h db", "hunter22"),
+            ("MYSQL_PWD=hunter22 mysql", "hunter22"),
+            ("SESSION_TOKEN=a1b2c3d4e5", "a1b2c3d4e5"),
+            ("BOT_TOKEN=a1b2c3d4e5", "a1b2c3d4e5"),
+            ("curl -u admin:hunter22 https://x.test", "hunter22"),
+            ("curl --user admin:hunter22 https://x.test", "hunter22"),
+            ("curl --user=admin:hunter22 https://x.test", "hunter22"),
+            ("curl -s -u \"admin:p@ss w0rd\" https://x.test", "p@ss w0rd"),
+        ] {
+            let (clean, red) = scrub_secrets(input);
+            assert!(red && !clean.contains(leak), "{input:?} leaked: {clean}");
+        }
     }
 
     #[test]
