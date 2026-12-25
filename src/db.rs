@@ -253,11 +253,16 @@ pub fn open_hook_db(path: &Path) -> Result<Connection, rusqlite::Error> {
         }
     }
     let mut conn = Connection::open(path)?;
-    conn.busy_timeout(std::time::Duration::from_millis(8))?;
+    conn.busy_timeout(std::time::Duration::from_millis(25))?;
     if new_db {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA auto_vacuum=INCREMENTAL;")?;
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // Fast path: skip sqlite_schema scan on every tool call once schema is current.
+    let ver: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap_or(0);
+    if !new_db && ver >= SCHEMA_VERSION {
+        return Ok(conn);
+    }
     let (has_live, has_quota): (bool, bool) = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'live_events'),
                 EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'quota_samples')",
@@ -308,7 +313,7 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let mut conn = Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    conn.busy_timeout(std::time::Duration::from_millis(2500)).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_millis(15000)).map_err(|e| e.to_string())?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;

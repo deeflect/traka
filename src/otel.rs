@@ -572,7 +572,7 @@ mod tests {
     fn background_ingest_uses_listener_busy_timeout() {
         let db = open_ingest_db(Path::new(":memory:")).unwrap();
         let timeout: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0)).unwrap();
-        assert_eq!(timeout, 2500);
+        assert_eq!(timeout, 15000);
     }
 
     #[test]
