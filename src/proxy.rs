@@ -132,14 +132,21 @@ fn dispatch_client(
         write_http_status(&stream, 503, "Service Unavailable", "");
         return;
     };
+    let err_stream = stream.try_clone().ok();
     let conn = Arc::clone(conn);
     let state = Arc::clone(state);
     let agent = Arc::clone(agent);
     let upstream = upstream.to_owned();
-    std::thread::spawn(move || {
+    if let Err(e) = std::thread::Builder::new().spawn(move || {
         let _slot = slot;
         let _ = handle_client(stream, &upstream, &agent, &state, &conn);
-    });
+    }) {
+        eprintln!("traka proxy failed to spawn client thread: {e}");
+        if let Some(s) = err_stream {
+            let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+            write_http_status(&s, 503, "Service Unavailable", "");
+        }
+    }
 }
 
 pub fn run_proxy(db_path: &Path, port: u16, upstream: &str) -> Result<(), String> {
@@ -224,6 +231,23 @@ fn is_http_tchar(b: u8) -> bool {
 
 fn is_supported_method(method: &str) -> bool {
     matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    OmitContentLength,
+    PreserveContentLength,
+    FramedBody,
+}
+
+fn response_body_framing(method: &str, status: u16) -> BodyFraming {
+    if (100..200).contains(&status) || status == 204 {
+        BodyFraming::OmitContentLength
+    } else if method == "HEAD" || status == 304 {
+        BodyFraming::PreserveContentLength
+    } else {
+        BodyFraming::FramedBody
+    }
 }
 
 fn is_valid_origin_path(path: &str) -> bool {
@@ -414,11 +438,13 @@ fn handle_client(
     };
     let ttft_ms = started.elapsed().as_millis() as i64;
     let status_code = resp.status();
-    let status = i64::from(status_code.as_u16());
+    let code = status_code.as_u16();
+    let status = i64::from(code);
     let reason = status_code.canonical_reason().unwrap_or("");
+    let framing = response_body_framing(method, code);
 
     let mut rl_map = serde_json::Map::new();
-    let mut out_headers = format!("HTTP/1.1 {} {reason}\r\nConnection: close\r\n", status_code.as_u16());
+    let mut out_headers = format!("HTTP/1.1 {code} {reason}\r\nConnection: close\r\n");
     for (name, value) in resp.headers() {
         let k = name.as_str();
         let Ok(v) = value.to_str() else { continue };
@@ -426,30 +452,41 @@ fn handle_client(
         if lower.contains("ratelimit") || lower == "retry-after" {
             rl_map.insert(lower.clone(), json!(v));
         }
-        if !matches!(
+        let strip = matches!(
             lower.as_str(),
-            "transfer-encoding" | "connection" | "content-encoding" | "content-length"
-        ) {
+            "transfer-encoding" | "connection" | "keep-alive" | "proxy-connection"
+        ) || (lower == "content-length" && framing != BodyFraming::PreserveContentLength)
+            || (lower == "content-encoding" && v.trim().eq_ignore_ascii_case("identity"));
+        if !strip {
             out_headers.push_str(&format!("{k}: {v}\r\n"));
         }
     }
-    let resp_body = match resp
-        .into_body()
-        .into_with_config()
-        .limit(MAX_BODY as u64)
-        .read_to_vec()
-    {
-        Ok(b) => b,
-        Err(e) => {
-            write_http_status(&stream, 502, "Bad Gateway", "");
-            return Err(e.to_string());
+    let resp_body = match framing {
+        BodyFraming::OmitContentLength | BodyFraming::PreserveContentLength => {
+            out_headers.push_str("\r\n");
+            Vec::new()
+        }
+        BodyFraming::FramedBody => {
+            let body_bytes = match resp
+                .into_body()
+                .into_with_config()
+                .limit(MAX_BODY as u64)
+                .read_to_vec()
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    write_http_status(&stream, 502, "Bad Gateway", "");
+                    return Err(e.to_string());
+                }
+            };
+            out_headers.push_str(&format!("Content-Length: {}\r\n\r\n", body_bytes.len()));
+            body_bytes
         }
     };
-    out_headers.push_str(&format!("Content-Length: {}\r\n\r\n", resp_body.len()));
 
     let mut out_stream = reader.into_inner();
     out_stream.write_all(out_headers.as_bytes()).map_err(|e| e.to_string())?;
-    if method != "HEAD" && !resp_body.is_empty() {
+    if framing == BodyFraming::FramedBody && !resp_body.is_empty() {
         out_stream.write_all(&resp_body).map_err(|e| e.to_string())?;
     }
     let total_ms = started.elapsed().as_millis() as i64;
@@ -575,7 +612,7 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 
-    fn send_raw_to_proxy(raw_request: &[u8], upstream_url: &str, close_after_write: bool) -> String {
+    fn send_raw_to_proxy_bytes(raw_request: &[u8], upstream_url: &str, close_after_write: bool) -> Vec<u8> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -594,7 +631,11 @@ mod tests {
         let _ = handle_client(server, upstream_url, &agent, &state, &conn);
         let mut resp = Vec::new();
         let _ = client.read_to_end(&mut resp);
-        String::from_utf8_lossy(&resp).into_owned()
+        resp
+    }
+
+    fn send_raw_to_proxy(raw_request: &[u8], upstream_url: &str, close_after_write: bool) -> String {
+        String::from_utf8_lossy(&send_raw_to_proxy_bytes(raw_request, upstream_url, close_after_write)).into_owned()
     }
 
     #[test]
@@ -635,49 +676,80 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "got {resp:?}");
         }
 
-        for (method, req_body, status_line, upstream_raw_resp, expected_status_prefix, expected_body) in [
+        assert_eq!(response_body_framing("GET", 100), BodyFraming::OmitContentLength);
+        assert_eq!(response_body_framing("HEAD", 103), BodyFraming::OmitContentLength);
+        assert_eq!(response_body_framing("HEAD", 204), BodyFraming::OmitContentLength);
+        assert_eq!(response_body_framing("OPTIONS", 204), BodyFraming::OmitContentLength);
+        assert_eq!(response_body_framing("HEAD", 200), BodyFraming::PreserveContentLength);
+        assert_eq!(response_body_framing("GET", 304), BodyFraming::PreserveContentLength);
+        assert_eq!(response_body_framing("GET", 200), BodyFraming::FramedBody);
+
+        for (method, req_body, upstream_raw_resp, expected_status_prefix, expected_cl, expected_body) in [
             (
                 "PUT",
                 "{\"x\":1}",
-                "HTTP/1.1 201 Created",
-                "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nX-RateLimit-Remaining: 9\r\n\r\n7\r\ncreated\r\n0\r\n\r\n",
+                "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nX-RateLimit-Remaining: 9\r\n\r\n7\r\ncreated\r\n0\r\n\r\n",
                 "HTTP/1.1 201 Created\r\n",
+                Some(7usize),
                 "created",
             ),
             (
                 "PATCH",
                 "{\"y\":2}",
-                "HTTP/1.1 429 Too Many Requests",
                 "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Encoding: identity\r\nContent-Length: 9\r\n\r\nthrottled",
                 "HTTP/1.1 429 Too Many Requests\r\n",
+                Some(9usize),
                 "throttled",
             ),
             (
                 "DELETE",
                 "",
-                "HTTP/1.1 404 Not Found",
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\ngone",
                 "HTTP/1.1 404 Not Found\r\n",
+                Some(4usize),
                 "gone",
             ),
             (
                 "OPTIONS",
                 "",
-                "HTTP/1.1 204 No Content",
                 "HTTP/1.1 204 No Content\r\nAllow: GET, POST\r\nContent-Length: 0\r\n\r\n",
                 "HTTP/1.1 204 No Content\r\n",
+                None,
                 "",
             ),
             (
                 "HEAD",
                 "",
-                "HTTP/1.1 200 OK",
                 "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n",
                 "HTTP/1.1 200 OK\r\n",
+                Some(42usize),
+                "",
+            ),
+            (
+                "HEAD",
+                "",
+                "HTTP/1.1 200 OK\r\nX-Test: no-cl\r\n\r\n",
+                "HTTP/1.1 200 OK\r\n",
+                None,
+                "",
+            ),
+            (
+                "GET",
+                "",
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 42\r\n\r\n",
+                "HTTP/1.1 304 Not Modified\r\n",
+                Some(42usize),
+                "",
+            ),
+            (
+                "GET",
+                "",
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v2\"\r\n\r\n",
+                "HTTP/1.1 304 Not Modified\r\n",
+                None,
                 "",
             ),
         ] {
-            let _ = status_line;
             let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
             let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
             let raw_resp = upstream_raw_resp.as_bytes().to_vec();
@@ -726,13 +798,79 @@ mod tests {
             let (hdrs, body_out) = proxy_resp.split_once("\r\n\r\n").unwrap();
             let hdr_lower = hdrs.to_ascii_lowercase();
             assert!(!hdr_lower.contains("transfer-encoding:"));
+            assert!(!hdr_lower.contains("keep-alive:"));
+            assert!(!hdr_lower.contains("proxy-connection:"));
             assert!(!hdr_lower.contains("content-encoding:"));
-            assert!(
-                hdr_lower.contains(&format!("content-length: {}", expected_body.len())),
-                "headers missing accurate Content-Length: {hdrs:?}"
-            );
+            match expected_cl {
+                Some(cl) => assert!(
+                    hdr_lower.contains(&format!("content-length: {cl}\r\n"))
+                        || hdr_lower.ends_with(&format!("content-length: {cl}")),
+                    "headers missing expected Content-Length: {cl}: {hdrs:?}"
+                ),
+                None => assert!(
+                    !hdr_lower.contains("content-length:"),
+                    "headers must omit Content-Length: {hdrs:?}"
+                ),
+            }
             assert_eq!(body_out, expected_body);
         }
+    }
+
+    #[test]
+    fn preserves_non_identity_content_encoding_and_raw_body_length() {
+        // Minimal valid gzip-compressed stream for "ok" (non-UTF-8 raw bytes).
+        let gzip_bytes: &[u8] = &[
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+            0xcb, 0xcf, 0x06, 0x00, 0x93, 0x0e, 0x16, 0x17, 0x02, 0x00,
+            0x00, 0x00,
+        ];
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
+        let raw_payload = gzip_bytes.to_vec();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = upstream.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                raw_payload.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&raw_payload).unwrap();
+            s.write_all(b"\r\n0\r\n\r\n").unwrap();
+        });
+
+        let raw_resp = send_raw_to_proxy_bytes(
+            b"GET /v1/compressed HTTP/1.1\r\nHost: x\r\n\r\n",
+            &upstream_url,
+            false,
+        );
+        server.join().unwrap();
+        let sep = raw_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response header/body separator");
+        let hdrs = std::str::from_utf8(&raw_resp[..sep]).unwrap();
+        let hdr_lower = hdrs.to_ascii_lowercase();
+        let body_out = &raw_resp[sep + 4..];
+
+        assert!(hdrs.starts_with("HTTP/1.1 200 OK\r\n"), "got {hdrs:?}");
+        assert!(!hdr_lower.contains("transfer-encoding:"), "got {hdrs:?}");
+        assert!(
+            hdr_lower.contains("content-encoding: gzip"),
+            "must preserve non-identity Content-Encoding: {hdrs:?}"
+        );
+        assert!(
+            hdr_lower.contains(&format!("content-length: {}", gzip_bytes.len())),
+            "Content-Length must match exact forwarded raw bytes: {hdrs:?}"
+        );
+        assert_eq!(body_out, gzip_bytes);
     }
 
     #[test]

@@ -342,11 +342,13 @@ fn archive_files_tar_zstd(
         };
         // Close parent's copy of the pipe read end immediately so `tar` gets EPIPE if `zstd` exits early.
         drop(zstd_cmd);
-        let zstd_status = zstd_child.wait().map_err(|e| e.to_string())?;
-        if !zstd_status.success() {
+        let zstd_res = zstd_child.wait();
+        if !matches!(&zstd_res, Ok(s) if s.success()) {
             let _ = tar_child.kill();
         }
-        let tar_status = tar_child.wait().map_err(|e| e.to_string())?;
+        let tar_res = tar_child.wait();
+        let zstd_status = zstd_res.map_err(|e| e.to_string())?;
+        let tar_status = tar_res.map_err(|e| e.to_string())?;
         if !tar_status.success() || !zstd_status.success() {
             return Err("tar/zstd archive failed".into());
         }
