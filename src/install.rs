@@ -5,7 +5,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
@@ -452,18 +455,97 @@ fn parse_json_object(path: &Path, raw: &[u8]) -> Result<OrderedJson, String> {
     Ok(doc)
 }
 
+fn resolve_write_target(path: &Path) -> Result<(PathBuf, Option<u32>), String> {
+    match fs::symlink_metadata(path) {
+        Ok(lmeta) if lmeta.file_type().is_symlink() => {
+            let resolved = fs::canonicalize(path)
+                .map_err(|e| format!("resolve symlink {}: {e}", path.display()))?;
+            let target_meta = fs::metadata(&resolved)
+                .map_err(|e| format!("stat symlink target {}: {e}", resolved.display()))?;
+            if !target_meta.is_file() {
+                return Err(format!(
+                    "symlink target {} (from {}) is not a regular file",
+                    resolved.display(),
+                    path.display()
+                ));
+            }
+            Ok((resolved, Some(target_meta.permissions().mode() & 0o7777)))
+        }
+        Ok(lmeta) => {
+            if !lmeta.is_file() {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+            Ok((path.to_path_buf(), Some(lmeta.permissions().mode() & 0o7777)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((path.to_path_buf(), None)),
+        Err(e) => Err(format!("stat {}: {e}", path.display())),
+    }
+}
+
+fn next_temp_suffix() -> String {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rnd = [0u8; 8];
+    if SystemRandom::new().fill(&mut rnd).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        rnd = nanos.to_le_bytes();
+    }
+    format!("{}.{seq}.{:016x}", std::process::id(), u64::from_le_bytes(rnd))
+}
+
+fn open_unique_temp_with(
+    parent: &Path,
+    base_name: &str,
+    mode: u32,
+    mut suffix_fn: impl FnMut() -> String,
+) -> Result<(PathBuf, fs::File), String> {
+    for _ in 0..64 {
+        let tmp_name = format!(".{base_name}.traka.{}.tmp", suffix_fn());
+        let tmp_path = parent.join(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("open temp {}: {e}", tmp_path.display())),
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp file in {} after 64 attempts",
+        parent.display()
+    ))
+}
+
 fn write_atomic_with_backup(
     path: &Path,
     original: Option<(&[u8], u32)>,
     rendered: &[u8],
 ) -> Result<Option<PathBuf>, String> {
-    let parent = path.parent().ok_or_else(|| format!("missing parent for {}", path.display()))?;
+    let (write_target, existing_mode) = resolve_write_target(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("missing parent for {}", path.display()))?;
     if !parent.is_dir() {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(parent)
             .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let target_parent = write_target
+        .parent()
+        .ok_or_else(|| format!("missing parent for {}", write_target.display()))?;
+    if !target_parent.is_dir() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(target_parent)
+            .map_err(|e| format!("create {}: {e}", target_parent.display()))?;
     }
 
     let mut created_backup = None;
@@ -472,50 +554,70 @@ fn write_atomic_with_backup(
             let mut bak_os = path.as_os_str().to_os_string();
             bak_os.push(".traka.bak");
             let bak_path = PathBuf::from(bak_os);
-            if !bak_path.exists() {
-                let mut bf = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&bak_path)
-                    .map_err(|e| format!("backup {}: {e}", bak_path.display()))?;
-                let _ = fs::set_permissions(&bak_path, fs::Permissions::from_mode(0o600));
-                bf.write_all(orig_bytes)
-                    .map_err(|e| format!("write backup {}: {e}", bak_path.display()))?;
-                bf.sync_all()
-                    .map_err(|e| format!("sync backup {}: {e}", bak_path.display()))?;
-                created_backup = Some(bak_path);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&bak_path)
+            {
+                Ok(mut bf) => {
+                    let bak_res = (|| -> Result<(), String> {
+                        bf.set_permissions(fs::Permissions::from_mode(0o600))
+                            .map_err(|e| format!("chmod backup {}: {e}", bak_path.display()))?;
+                        bf.write_all(orig_bytes)
+                            .map_err(|e| format!("write backup {}: {e}", bak_path.display()))?;
+                        bf.sync_all()
+                            .map_err(|e| format!("sync backup {}: {e}", bak_path.display()))
+                    })();
+                    if let Err(e) = bak_res {
+                        drop(bf);
+                        let _ = fs::remove_file(&bak_path);
+                        return Err(e);
+                    }
+                    created_backup = Some(bak_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let bmeta = fs::symlink_metadata(&bak_path)
+                        .map_err(|se| format!("backup {}: {se}", bak_path.display()))?;
+                    if !bmeta.is_file() {
+                        return Err(format!(
+                            "backup {} exists and is not a regular file",
+                            bak_path.display()
+                        ));
+                    }
+                }
+                Err(e) => return Err(format!("backup {}: {e}", bak_path.display())),
             }
             orig_mode & 0o7777
         }
-        None => 0o600,
+        None => existing_mode.unwrap_or(0o600),
     };
 
-    let tmp_name = format!(
-        ".{}.traka.{}.tmp",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("hooks.json"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
-    let mut tf = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(&tmp_path)
-        .map_err(|e| format!("open temp {}: {e}", tmp_path.display()))?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("chmod {}: {e}", tmp_path.display()))?;
-    tf.write_all(rendered)
-        .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-    tf.sync_all()
-        .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
-    drop(tf);
-
-    fs::rename(&tmp_path, path).map_err(|e| {
+    let base_name = write_target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hooks.json");
+    let (tmp_path, mut tf) = open_unique_temp_with(target_parent, base_name, mode, next_temp_suffix)?;
+    let write_res = (|| -> Result<(), String> {
+        tf.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {}: {e}", tmp_path.display()))?;
+        tf.write_all(rendered)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        tf.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+        drop(tf);
+        fs::rename(&tmp_path, &write_target).map_err(|e| {
+            format!(
+                "rename {} -> {}: {e}",
+                tmp_path.display(),
+                write_target.display()
+            )
+        })
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        format!("rename {} -> {}: {e}", tmp_path.display(), path.display())
-    })?;
+        return Err(e);
+    }
     Ok(created_backup)
 }
 
@@ -548,16 +650,23 @@ fn run_manage(
 
     for target in targets {
         let cfg_path = target.config_path(home);
-        let exists = cfg_path.is_file();
-        if !exists && (!installing || !target.is_installed(home)) {
+        let path_present = match fs::symlink_metadata(&cfg_path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("stat {}: {e}", cfg_path.display())),
+        };
+        if !path_present && (!installing || !target.is_installed(home)) {
             println!("{verb} [{}]: skipped ({} not present)", target.name(), cfg_path.display());
             outcomes.push((target, ActionOutcome::SkippedMissing));
             continue;
         }
 
-        let (orig_bytes, orig_mode, before_doc) = if exists {
+        let (orig_bytes, orig_mode, before_doc) = if path_present {
             let meta = fs::metadata(&cfg_path)
                 .map_err(|e| format!("stat {}: {e}", cfg_path.display()))?;
+            if !meta.is_file() {
+                return Err(format!("{}: not a regular file", cfg_path.display()));
+            }
             let bytes = fs::read(&cfg_path)
                 .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
             let doc = parse_json_object(&cfg_path, &bytes)?;
@@ -849,5 +958,109 @@ mod tests {
         assert!(!home.join(".claude/settings.json.traka.bak").exists());
 
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_with_backup_preserves_symlinks_and_rejects_dangling_or_dir_targets() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("traka-install-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let dotfiles = root.join("dotfiles/claude");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(&dotfiles).unwrap();
+        let bin = home.join(".local/bin/traka");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"").unwrap();
+
+        let real_settings = dotfiles.join("settings.json");
+        let initial = "{\"theme\":\"dark\"}\n";
+        fs::write(&real_settings, initial).unwrap();
+        fs::set_permissions(&real_settings, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let rel_target = PathBuf::from("../../dotfiles/claude/settings.json");
+        let link_settings = home.join(".claude/settings.json");
+        symlink(&rel_target, &link_settings).unwrap();
+
+        let applied = run_install(&home, Some("claude"), true).unwrap();
+        assert!(matches!(applied[0].1, ActionOutcome::Applied { backup: Some(_) }));
+
+        // Symlink itself remains intact and continues pointing at the relative target.
+        assert!(fs::symlink_metadata(&link_settings).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link_settings).unwrap(), rel_target);
+        // Real target file was updated atomically and kept its 0640 permissions.
+        assert_eq!(fs::metadata(&real_settings).unwrap().permissions().mode() & 0o777, 0o640);
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&real_settings).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert!(parsed["hooks"]["PreToolUse"].is_array());
+        // First-touch backup written cleanly with 0600 permissions.
+        let bak = home.join(".claude/settings.json.traka.bak");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), initial);
+        assert_eq!(fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Uninstall also preserves the symlink intact.
+        run_uninstall(&home, Some("claude"), true).unwrap();
+        assert!(fs::symlink_metadata(&link_settings).unwrap().file_type().is_symlink());
+
+        // Dangling symlink fails cleanly without replacing the symlink or creating the target.
+        let dangling = root.join("dangling.json");
+        let missing = root.join("missing-target.json");
+        symlink(&missing, &dangling).unwrap();
+        assert!(write_atomic_with_backup(&dangling, None, b"{}\n").is_err());
+        assert!(fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+        assert!(!missing.exists());
+
+        // Symlink pointing to a directory fails cleanly.
+        let dir_target = root.join("some-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let dir_link = root.join("dir-link.json");
+        symlink(&dir_target, &dir_link).unwrap();
+        assert!(write_atomic_with_backup(&dir_link, None, b"{}\n").is_err());
+        assert!(fs::symlink_metadata(&dir_link).unwrap().file_type().is_symlink());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_with_backup_uses_create_new_and_retries_conflicting_tmp_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("traka-install-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("hooks.json");
+        let victim = dir.join("victim.json");
+        // Pre-create the old predictable `.{name}.traka.{pid}.tmp` path as a dangling symlink.
+        let predictable_tmp = dir.join(format!(".hooks.json.traka.{}.tmp", std::process::id()));
+        symlink(&victim, &predictable_tmp).unwrap();
+
+        let bak = write_atomic_with_backup(&target, None, b"{\"safe\":true}\n").unwrap();
+        assert!(bak.is_none());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"safe\":true}\n");
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!victim.exists(), "predictable temp symlink target must never be created");
+        assert!(fs::symlink_metadata(&predictable_tmp).unwrap().file_type().is_symlink());
+
+        // Deterministically exercise the AlreadyExists retry branch on both regular file and symlink collisions.
+        let existing_tmp = dir.join(".hooks.json.traka.collide-file.tmp");
+        fs::write(&existing_tmp, b"keep-me").unwrap();
+        let symlink_tmp = dir.join(".hooks.json.traka.collide-link.tmp");
+        let victim2 = dir.join("victim2.json");
+        symlink(&victim2, &symlink_tmp).unwrap();
+
+        let mut suffixes = ["collide-file", "collide-link", "fresh-winner"].into_iter();
+        let (opened_path, mut opened_file) = open_unique_temp_with(&dir, "hooks.json", 0o600, || {
+            suffixes.next().unwrap().to_owned()
+        })
+        .unwrap();
+        opened_file.write_all(b"ok").unwrap();
+        drop(opened_file);
+        assert_eq!(opened_path, dir.join(".hooks.json.traka.fresh-winner.tmp"));
+        assert_eq!(fs::read(&existing_tmp).unwrap(), b"keep-me");
+        assert!(!victim2.exists());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
