@@ -146,10 +146,14 @@ fn report(c: &Connection, since: i64, opts: &Options) -> rusqlite::Result<Value>
       CREATE INDEX children ON edges(parent);
       CREATE INDEX roots ON edges(id);
       CREATE INDEX usage_run ON usage(run);
-      CREATE TEMP TABLE proofs AS SELECT session_id,ts_ms,id,reason FROM guard_decisions WHERE hook='verification-stop';
-      CREATE INDEX proof_sid ON proofs(session_id,ts_ms);
+      CREATE TEMP TABLE proofs AS
+        SELECT t.id, g.ts_ms, g.id event_id, g.outcome, g.reason,
+            row_number() OVER (PARTITION BY t.id ORDER BY g.ts_ms DESC,g.id DESC) AS latest
+        FROM tasks t JOIN guard_decisions g ON g.session_id=t.sid AND g.ts_ms BETWEEN t.start AND t.finish
+        WHERE g.hook='verification-stop';
+      CREATE INDEX proofs_by_task ON proofs(id,latest);
       CREATE TEMP TABLE checks AS
-        SELECT t.id, g.outcome,
+        SELECT t.id, g.ts_ms, g.id event_id, g.outcome,
             row_number() OVER (PARTITION BY t.id ORDER BY g.ts_ms DESC,g.id DESC) AS latest,
             max(g.outcome='fail') OVER (PARTITION BY t.id) AS had_failure
         FROM tasks t JOIN guard_decisions g ON g.session_id=t.sid AND g.ts_ms BETWEEN t.start AND t.finish
@@ -170,9 +174,17 @@ fn report(c: &Connection, since: i64, opts: &Options) -> rusqlite::Result<Value>
                WHEN ck.outcome='unknown' THEN 'stopped'
                WHEN ck.had_failure THEN 'recovered'
                WHEN ck.outcome='allow' THEN 'clean' END check_result,
-          (SELECT reason FROM proofs g WHERE g.session_id=t.sid
-           AND g.ts_ms BETWEEN t.start AND t.finish ORDER BY g.ts_ms DESC,g.id DESC LIMIT 1) evidence
+          p.reason evidence,
+          CASE WHEN r.rating IS NULL AND (p.ts_ms,p.event_id) > (ck.ts_ms,ck.event_id)
+            AND NOT EXISTS (SELECT 1 FROM guard_decisions g WHERE g.session_id=t.sid
+                AND g.hook='verify' AND g.outcome='unknown' AND g.ts_ms BETWEEN ck.ts_ms AND t.finish
+                AND (g.ts_ms,g.id) > (ck.ts_ms,ck.event_id)) THEN
+            CASE WHEN ck.outcome='allow' AND p.outcome='allow' AND p.reason IN ('tested-tree','checked-tree')
+                 THEN CASE WHEN ck.had_failure THEN 'reworked' ELSE 'first-pass' END
+                 WHEN ck.outcome='fail' AND p.outcome='unknown' AND p.reason='unverified-tree'
+                 THEN 'unresolved' END END auto_rating
           FROM costs JOIN tasks t ON t.id=costs.root
+          LEFT JOIN proofs p ON p.id=t.id AND p.latest=1
           LEFT JOIN checks ck ON ck.id=t.id AND ck.latest=1 LEFT JOIN task_ratings r ON r.run_id=t.id;")?;
     let summary=query_rows(c,"WITH ranked AS (SELECT *,
         row_number() OVER (PARTITION BY model,trial ORDER BY fresh NULLS LAST) fr,
@@ -181,6 +193,13 @@ fn report(c: &Connection, since: i64, opts: &Options) -> rusqlite::Result<Value>
         count(elapsed_ms) OVER (PARTITION BY model,trial) ne
         FROM results)
         SELECT model,trial,count(*) runs,count(rating) reviewed,count(fresh) metered,
+        count(auto_rating) auto_rated,
+        count(*) FILTER (WHERE auto_rating='first-pass') auto_first_pass,
+        count(*) FILTER (WHERE auto_rating='reworked') auto_reworked,
+        count(*) FILTER (WHERE auto_rating='unresolved') auto_unresolved,
+        count(fresh) FILTER (WHERE auto_rating IS NOT NULL) auto_metered,
+        sum(fresh) FILTER (WHERE auto_rating IS NOT NULL) /
+            nullif(count(fresh) FILTER (WHERE auto_rating IN ('first-pass','reworked')),0) auto_fresh_per_pass,
         count(*) FILTER (WHERE check_result='clean') clean_checks,
         count(*) FILTER (WHERE check_result='recovered') recovered_checks,
         count(*) FILTER (WHERE check_result='failed') failed_checks,
@@ -200,7 +219,7 @@ fn report(c: &Connection, since: i64, opts: &Options) -> rusqlite::Result<Value>
         FROM ranked GROUP BY model,trial ORDER BY runs DESC,model,trial",[])?;
     let recent = query_rows(
         c,
-        "SELECT id,datetime(start/1000,'unixepoch','localtime') started,model,trial,rating,elapsed_ms,children,fresh,evidence,check_result FROM results
+        "SELECT id,datetime(start/1000,'unixepoch','localtime') started,model,trial,rating,auto_rating,elapsed_ms,children,fresh,evidence,check_result FROM results
         WHERE ?1 IS NULL OR id=?1 ORDER BY start DESC LIMIT ?2",
         params![opts.run, if opts.run.is_some() { 1 } else { opts.recent }],
     )?;
@@ -210,6 +229,84 @@ fn report(c: &Connection, since: i64, opts: &Options) -> rusqlite::Result<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_ratings_require_a_matching_final_tree_and_yield_to_reviews() {
+        let c = crate::db::open_db(Path::new(":memory:")).unwrap();
+        init(&c).unwrap();
+        for (sid, checks, proof) in [
+            ("clean", "p", "checked-tree"),
+            ("fixed", "fp", "tested-tree"),
+            ("failed", "pf", "unverified-tree"),
+            ("conflict", "p", "unverified-tree"),
+            ("stop", "ps", "tested-tree"),
+            ("ambiguous", "fu", "unverified-tree"),
+            ("old", "p", "tested-tree"),
+            ("none", "", "tested-tree"),
+            ("manual", "p", "tested-tree"),
+        ] {
+            c.execute("INSERT INTO tasks VALUES (?1,?1,'model',1,10,?1,1)", [sid])
+                .unwrap();
+            c.execute("INSERT INTO attempts VALUES (?1,?1)", [sid])
+                .unwrap();
+            c.execute(r#"INSERT INTO t3_events(ts_ms,event,turn_id,input_tok,cache_read_tok,payload_json)
+                VALUES (1,'provider.turn.trace',?1,25,5,'{"turnTokenUsage":{"usageStatus":"complete"}}')"#, [sid]).unwrap();
+            let event = |ts: usize, hook: &str, outcome: &str, reason: &str| {
+                c.execute("INSERT INTO guard_decisions(ts_ms,client,hook,outcome,reason,session_id,dedupe_key)
+                    VALUES(?1,'codex',?2,?3,?4,?5,?5||?1)", params![ts,hook,outcome,reason,sid]).unwrap();
+            };
+            for (i, check) in checks.chars().enumerate() {
+                let (outcome, reason) = match check {
+                    'p' => ("allow", "successful-check"),
+                    'f' => ("fail", "no-successful-check"),
+                    'u' => ("unknown", "runner-no-proof"),
+                    _ => ("unknown", "terminated"),
+                };
+                event(i + 2, "verify", outcome, reason);
+            }
+            event(
+                if sid == "old" { 1 } else { 9 },
+                "verification-stop",
+                if proof == "unverified-tree" {
+                    "unknown"
+                } else {
+                    "allow"
+                },
+                proof,
+            );
+        }
+        c.execute(
+            "INSERT INTO task_ratings(run_id,rating) VALUES ('manual','rejected')",
+            [],
+        )
+        .unwrap();
+        let opts = Options {
+            days: 7,
+            recent: 10,
+            run: None,
+            rate: None,
+            trial: None,
+            clear: false,
+        };
+        let r = report(&c, 0, &opts).unwrap();
+        let s = &r["summary"][0];
+        assert_eq!(s["auto_rated"], 3);
+        assert_eq!(s["auto_first_pass"], 1);
+        assert_eq!(s["auto_reworked"], 1);
+        assert_eq!(s["auto_unresolved"], 1);
+        assert_eq!(s["auto_fresh_per_pass"], 30);
+        assert_eq!(s["reviewed"], 1);
+        assert!(s["fresh_per_accepted"].is_null());
+        for row in r["recent"].as_array().unwrap() {
+            let expected = match row["id"].as_str().unwrap() {
+                "clean" => json!("first-pass"),
+                "fixed" => json!("reworked"),
+                "failed" => json!("unresolved"),
+                _ => Value::Null,
+            };
+            assert_eq!(row["auto_rating"], expected, "{}", row["id"]);
+        }
+    }
 
     #[test]
     fn review_is_explicit_includes_child_usage_and_clears() {
