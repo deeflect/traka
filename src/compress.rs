@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::macos::fs::MetadataExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,8 +12,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db;
 
+#[cfg(target_os = "macos")]
 const UF_COMPRESSED: u32 = 0x20;
 const MIN_BYTES: u64 = 4096;
+
+#[cfg(target_os = "macos")]
+fn is_apfs_compressed(meta: &fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt as _;
+    (meta.st_flags() & UF_COMPRESSED) != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_apfs_compressed(_meta: &fs::Metadata) -> bool {
+    false
+}
 
 #[derive(Default)]
 pub struct BucketStats {
@@ -183,7 +195,7 @@ fn walk_candidates(harness: &'static str, dir: &Path, cutoff_ms: i64, out: &mut 
             if harness != "t3-provider" { walk_candidates(harness, &p, cutoff_ms, out); }
             continue;
         }
-        if harness == "t3-provider" && (p.extension().is_none_or(|e| e != "log") || meta.st_nlink() != 1) {
+        if harness == "t3-provider" && (p.extension().is_none_or(|e| e != "log") || meta.nlink() != 1) {
             continue;
         }
         if !meta.is_file() || meta.len() < MIN_BYTES {
@@ -205,7 +217,7 @@ fn walk_candidates(harness: &'static str, dir: &Path, cutoff_ms: i64, out: &mut 
                 continue;
             }
         }
-        if (meta.st_flags() & UF_COMPRESSED) != 0 {
+        if is_apfs_compressed(&meta) {
             continue;
         }
         let Ok(modified) = meta.modified() else { continue };
@@ -215,12 +227,13 @@ fn walk_candidates(harness: &'static str, dir: &Path, cutoff_ms: i64, out: &mut 
         if mtime_ms >= cutoff_ms {
             continue;
         }
-        out.push(Candidate { harness, path: p, size: meta.len(), modified, inode: meta.st_ino(), blocks: meta.st_blocks() });
+        out.push(Candidate { harness, path: p, size: meta.len(), modified, inode: meta.ino(), blocks: meta.blocks() });
     }
 }
 
 pub(crate) fn is_open(path: &Path) -> Result<bool, String> {
-    let result = Command::new("/usr/sbin/lsof").args(["-nP", "-t", "--"]).arg(path)
+    let lsof = db::resolve_bin("lsof", &["/usr/sbin/lsof", "/usr/bin/lsof"]);
+    let result = Command::new(lsof).args(["-nP", "-t", "--"]).arg(path)
         .output().map_err(|e| e.to_string())?;
     match result.status.code() {
         Some(0) if !result.stdout.is_empty() => Ok(true),
@@ -249,11 +262,11 @@ fn compress_one(c: &Candidate, idx: usize) -> Result<Option<u64>, String> {
     }
     let res = (|| -> Result<Option<u64>, String> {
         let tm = fs::symlink_metadata(&tmp).map_err(|e| e.to_string())?;
-        if tm.len() != c.size || tm.modified().ok() != Some(c.modified) || tm.st_blocks() >= c.blocks {
+        if tm.len() != c.size || tm.modified().ok() != Some(c.modified) || tm.blocks() >= c.blocks {
             return Ok(None);
         }
         if provider && is_open(&c.path)? { return Ok(None); }
-        let unchanged = |m: &fs::Metadata| m.st_ino() == c.inode && m.len() == c.size
+        let unchanged = |m: &fs::Metadata| m.ino() == c.inode && m.len() == c.size
             && m.modified().ok() == Some(c.modified);
         let cur = fs::symlink_metadata(&c.path).map_err(|e| e.to_string())?;
         if !unchanged(&cur) { return Ok(None); }
@@ -267,7 +280,7 @@ fn compress_one(c: &Candidate, idx: usize) -> Result<Option<u64>, String> {
             }
             fs::remove_file(backup).map_err(|e| e.to_string())?;
         }
-        Ok(Some(tm.st_blocks()))
+        Ok(Some(tm.blocks()))
     })();
     if !matches!(res, Ok(Some(_))) {
         let _ = fs::remove_file(&tmp);
@@ -304,8 +317,11 @@ fn cold_archive(home: &Path, db_path: &Path, days: u32, archive_dir: &Path, appl
     let tar_zst = archive_dir.join(format!("claude-subagents-{days}d-{}.tar.zst", jiff::Timestamp::now().as_second()));
     let list_body: String = ready.iter().map(|p| format!("{}\n", p.display())).collect();
     fs::write(&list_file, list_body).map_err(|e| e.to_string())?;
-    let status = Command::new("/usr/bin/tar")
-        .args(["--use-compress-program=/opt/homebrew/bin/zstd -19 -T0", "-cf"])
+    let zstd = db::resolve_zstd();
+    let tar = db::resolve_bin("tar", &["/usr/bin/tar", "/bin/tar"]);
+    let compress_prog = format!("--use-compress-program={} -19 -T0", zstd.display());
+    let status = Command::new(tar)
+        .args([compress_prog.as_str(), "-cf"])
         .arg(&tar_zst)
         .arg("-T")
         .arg(&list_file)
@@ -315,7 +331,7 @@ fn cold_archive(home: &Path, db_path: &Path, days: u32, archive_dir: &Path, appl
     if !status.success() {
         return Err("tar/zstd archive failed".into());
     }
-    let test = Command::new("/opt/homebrew/bin/zstd").args(["-t"]).arg(&tar_zst).status().map_err(|e| e.to_string())?;
+    let test = Command::new(&zstd).args(["-t"]).arg(&tar_zst).status().map_err(|e| e.to_string())?;
     if !test.success() {
         return Err("zstd integrity test failed; originals kept".into());
     }
@@ -407,15 +423,15 @@ mod tests {
             path: path.clone(),
             size: before.len(),
             modified: old_time,
-            inode: before.st_ino(),
-            blocks: before.st_blocks(),
+            inode: before.ino(),
+            blocks: before.blocks(),
         };
         let new_blocks = compress_one(&cand, 0).unwrap().expect("should compress");
         let after = fs::symlink_metadata(&path).unwrap();
         assert_eq!(after.len(), before.len());
         assert_eq!(after.modified().unwrap(), before.modified().unwrap());
-        assert_ne!(after.st_flags() & UF_COMPRESSED, 0);
-        assert!(new_blocks < before.st_blocks());
+        assert!(is_apfs_compressed(&after));
+        assert!(new_blocks < before.blocks());
         assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
         fs::remove_dir_all(&dir).unwrap();
     }

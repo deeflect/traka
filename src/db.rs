@@ -1,15 +1,16 @@
 //! SQLite WAL schema (v3), shared session types, cache-bust classification, and quota ingestion.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 use rusqlite::{params, Connection, Transaction};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::prompts::{self, PromptKey};
 
@@ -19,6 +20,97 @@ pub fn default_db_path(home: &Path) -> PathBuf {
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+pub(crate) fn host_env(home: &Path, key: &str) -> Option<OsString> {
+    if cfg!(test) && home != home_dir() {
+        return None;
+    }
+    std::env::var_os(key).filter(|v| !v.is_empty())
+}
+
+pub fn traka_state_dir(home: &Path) -> PathBuf {
+    traka_state_dir_with_env(home, |k| host_env(home, k))
+}
+
+pub fn traka_state_dir_with_env(home: &Path, env_fn: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    env_fn("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("traka"))
+        .unwrap_or_else(|| home.join(".local/state/traka"))
+}
+
+pub fn agent_stack_dir(home: &Path) -> PathBuf {
+    agent_stack_dir_with_env(home, |k| host_env(home, k))
+}
+
+pub fn agent_stack_dir_with_env(home: &Path, env_fn: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    if let Some(dir) = env_fn("AGENT_STACK_STATE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = env_fn("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("agent-stack");
+    }
+    home.join(".local/state/agent-stack")
+}
+
+pub fn resolve_bin(name: &str, fallbacks: &[&str]) -> PathBuf {
+    let is_exec = |p: &Path| {
+        fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if is_exec(&cand) {
+                return cand;
+            }
+        }
+    }
+    for fb in fallbacks {
+        let cand = Path::new(fb);
+        if is_exec(cand) {
+            return cand.to_path_buf();
+        }
+    }
+    PathBuf::from(name)
+}
+
+pub fn resolve_zstd() -> PathBuf {
+    resolve_bin("zstd", &["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"])
+}
+
+pub fn db_lock_path(db_path: &Path) -> Option<PathBuf> {
+    let s = db_path.as_os_str();
+    if s.is_empty() || s == OsStr::new(":memory:") {
+        return None;
+    }
+    let mut lock = s.to_os_string();
+    lock.push(".lock");
+    Some(PathBuf::from(lock))
+}
+
+/// Acquires an exclusive advisory `flock` on `<db_path>.lock` to serialize writers (`otel-listen` & `sync`).
+pub fn lock_db(db_path: &Path) -> Result<Option<File>, String> {
+    let Some(lock_path) = db_lock_path(db_path) else {
+        return Ok(None);
+    };
+    if let Some(parent) = lock_path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    file.lock().map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    Ok(Some(file))
 }
 
 pub fn tool_target(name: &str, path: Option<String>) -> (Option<String>, Option<String>) {
@@ -244,76 +336,51 @@ const LIVE_INDEXES: &str = "CREATE INDEX IF NOT EXISTS idx_live_events_ts ON liv
     CREATE INDEX IF NOT EXISTS idx_live_permissions ON live_events(event, ts_ms)
         WHERE event='permission-request' OR wait_ms IS NOT NULL;";
 
-pub fn open_hook_db(path: &Path) -> Result<Connection, rusqlite::Error> {
-    let new_db = !path.exists();
-    if new_db {
-        if let Some(parent) = path.parent() {
-            // Let SQLite report failure to open the database if the directory can't be made.
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    let mut conn = Connection::open(path)?;
-    conn.busy_timeout(std::time::Duration::from_millis(25))?;
-    if new_db {
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA auto_vacuum=INCREMENTAL;")?;
-    }
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    // Fast path: skip sqlite_schema scan on every tool call once schema is current.
-    let ver: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap_or(0);
-    if !new_db && ver >= SCHEMA_VERSION {
-        return Ok(conn);
-    }
-    let (has_live, has_quota): (bool, bool) = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'live_events'),
-                EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'quota_samples')",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if !has_live || !has_quota {
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let empty = !has_live && !has_quota && tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| row.get::<_, bool>(0),
-        )?;
-        if empty {
-            init_schema(&tx)?;
-            let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if version == 0 {
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-        } else {
-            if !has_live {
-                tx.execute_batch(LIVE_SCHEMA)?;
-                tx.execute_batch(LIVE_INDEXES)?;
-            }
-            if !has_quota {
-                tx.execute_batch(QUOTA_SCHEMA)?;
-            }
-        }
-        tx.commit()?;
-    }
-    Ok(conn)
-}
-
 pub fn tighten_db_perms(path: &Path) {
+    let ensure_mode = |p: &Path, target: u32| {
+        if let Ok(meta) = fs::metadata(p) {
+            if (meta.permissions().mode() & 0o777) != target {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(target));
+            }
+        }
+    };
     if let Some(parent) = path.parent() {
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        ensure_mode(parent, 0o700);
     }
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal", "-shm", ".lock", ".otel.lock"] {
         let mut os = path.as_os_str().to_owned();
         os.push(suffix);
-        let p = PathBuf::from(os);
-        if p.exists() {
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
-        }
+        ensure_mode(&PathBuf::from(os), 0o600);
     }
 }
 
 pub fn open_db(path: &Path) -> Result<Connection, String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let is_mem = path == Path::new(":memory:");
+    let new_db = is_mem || !path.exists();
+    if !is_mem {
+        if let Some(parent) = path.parent() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
     }
     let mut conn = Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     conn.busy_timeout(std::time::Duration::from_millis(15000)).map_err(|e| e.to_string())?;
+    if !new_db {
+        let ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
+        if ver >= SCHEMA_VERSION && has_read_path(&conn).unwrap_or(false) {
+            conn.execute_batch(
+                "PRAGMA synchronous=NORMAL;
+                 PRAGMA temp_store=MEMORY;
+                 PRAGMA foreign_keys=OFF;",
+            )
+            .map_err(|e| format!("pragmas: {e}"))?;
+            tighten_db_perms(path);
+            return Ok(conn);
+        }
+    }
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
@@ -323,6 +390,7 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
     )
     .map_err(|e| format!("pragmas: {e}"))?;
 
+    let _guard = lock_db(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let ver: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| e.to_string())?;
     if ver < 2 {
@@ -1028,42 +1096,95 @@ pub fn upsert_session(
     Ok(())
 }
 
+pub fn resolve_quota_path(home: &Path) -> PathBuf {
+    resolve_quota_path_with_env(home, |k| host_env(home, k))
+}
+
+pub fn resolve_quota_path_with_env(home: &Path, env_fn: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    if let Some(override_path) = env_fn("TRAKA_QUOTA_CACHE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_path);
+    }
+    let stack_quota = agent_stack_dir_with_env(home, &env_fn).join("quota.json");
+    if stack_quota.is_file() {
+        return stack_quota;
+    }
+    let legacy = home.join(".local/share/traka/quota-cache.json");
+    if legacy.is_file() {
+        return legacy;
+    }
+    if stack_quota.parent().is_some_and(Path::is_dir) {
+        return stack_quota;
+    }
+    legacy
+}
+
 pub fn ingest_quota_cache(conn: &Connection, home: &Path) -> usize {
-    QuotaCache::new(home).ingest(conn).unwrap_or_default()
+    let path = resolve_quota_path(home);
+    let Ok(mut file) = fs::File::open(&path) else { return 0 };
+    let Ok(meta) = file.metadata() else { return 0 };
+    let Some(mtime_ms) = meta.modified().ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok()) else { return 0 };
+    let size = meta.len();
+    let key = path.to_string_lossy();
+    let unchanged: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE path=?1 AND harness='quota' AND mtime_ms=?2 AND size_bytes=?3)",
+            params![key.as_ref(), mtime_ms, size as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if unchanged {
+        return 0;
+    }
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
+        return 0;
+    }
+    let Some(inserted) = ingest_quota_snapshot_with_watermark(conn, &raw, Some((key.as_ref(), mtime_ms, size))) else {
+        return 0;
+    };
+    inserted
 }
 
 /// Optional external quota cache JSON file (override via `TRAKA_QUOTA_CACHE`).
 pub struct QuotaCache {
-    path: PathBuf,
-    stamp: Option<(u64, u64, SystemTime, u64)>,
+    home: PathBuf,
+    pub path: PathBuf,
+    stamp: Option<(PathBuf, u64, u64, SystemTime, u64)>,
 }
 
 impl QuotaCache {
     pub fn new(home: &Path) -> Self {
-        let path = std::env::var_os("TRAKA_QUOTA_CACHE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share/traka/quota-cache.json"));
-        Self { path, stamp: None }
+        let path = resolve_quota_path(home);
+        Self { home: home.to_path_buf(), path, stamp: None }
     }
 
     pub fn ingest(&mut self, conn: &Connection) -> Option<usize> {
+        self.path = resolve_quota_path(&self.home);
         let mut file = fs::File::open(&self.path).ok()?;
         let meta = file.metadata().ok()?;
         // Writers replace the cache atomically, so use the opened file's identity.
-        let stamp = (meta.dev(), meta.ino(), meta.modified().ok()?, meta.len());
-        if self.stamp == Some(stamp) {
+        let stamp = (self.path.clone(), meta.dev(), meta.ino(), meta.modified().ok()?, meta.len());
+        if self.stamp.as_ref() == Some(&stamp) {
             return Some(0);
         }
         let mut raw = Vec::new();
         file.read_to_end(&mut raw).ok()?;
-        let inserted = ingest_quota_snapshot(conn, &raw)?;
+        let mtime_ms = stamp.3.duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_millis()).ok());
+        let key = self.path.to_string_lossy();
+        let wm = mtime_ms.map(|m| (key.as_ref(), m, stamp.4));
+        let inserted = ingest_quota_snapshot_with_watermark(conn, &raw, wm)?;
         self.stamp = Some(stamp);
         Some(inserted)
     }
 }
 
-fn ingest_quota_snapshot(conn: &Connection, raw: &[u8]) -> Option<usize> {
+fn ingest_quota_snapshot_with_watermark(
+    conn: &Connection,
+    raw: &[u8],
+    watermark: Option<(&str, i64, u64)>,
+) -> Option<usize> {
     let v: Value = serde_json::from_slice(raw).ok()?;
     let accounts = v.get("accounts").and_then(Value::as_object)?;
     let tx = conn.unchecked_transaction().ok()?;
@@ -1089,8 +1210,234 @@ fn ingest_quota_snapshot(conn: &Connection, raw: &[u8]) -> Option<usize> {
             }
         }
     }
+    if let Some((path, mtime_ms, size)) = watermark {
+        let has_files: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='files')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_files {
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO files (path, harness, session_id, mtime_ms, size_bytes, indexed_at)
+                 VALUES (?1, 'quota', '', ?2, ?3, ?4)",
+                params![path, mtime_ms, size as i64, Timestamp::now().as_millisecond()],
+            );
+        }
+    }
     tx.commit().ok()?;
     Some(inserted)
+}
+
+fn is_uuid_36(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+pub fn normalize_context_sid(session_id: &str) -> String {
+    let rest = if let Some(t3_rest) = session_id.strip_prefix("t3:") {
+        t3_rest.split_once(':').map_or(t3_rest, |(_, sid)| sid)
+    } else if let Some(c) = session_id.strip_prefix("claude:") {
+        c.rsplit('/').next().unwrap_or(c)
+    } else if let Some(a) = session_id.strip_prefix("agy:") {
+        a
+    } else if let Some(cx) = session_id.strip_prefix("codex:") {
+        if cx.starts_with("rollout-") && cx.len() > 37 && cx.as_bytes()[cx.len() - 37] == b'-' {
+            let tail = &cx[cx.len() - 36..];
+            if is_uuid_36(tail) {
+                return tail.to_owned();
+            }
+        }
+        cx
+    } else {
+        session_id
+    };
+    rest.to_owned()
+}
+
+pub fn publish_context(conn: &Connection, home: &Path) -> Result<bool, String> {
+    publish_context_with_env(conn, home, |k| host_env(home, k))
+}
+
+pub fn publish_context_with_env(
+    conn: &Connection,
+    home: &Path,
+    env_fn: impl Fn(&str) -> Option<OsString>,
+) -> Result<bool, String> {
+    let dir = agent_stack_dir_with_env(home, &env_fn);
+    let forced = env_fn("TRAKA_PUBLISH_CONTEXT").is_some_and(|v| v == OsStr::new("1"));
+    if !dir.is_dir() && !forced {
+        return Ok(false);
+    }
+    if !dir.is_dir() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+
+    let mut by_sid: HashMap<String, (u64, i64)> = HashMap::new();
+    let has_turns: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='turns')", [], |r| r.get(0))
+        .unwrap_or(false);
+    if has_turns {
+        // Scan recent turns in descending timestamp order to collect at least 64 active sessions quickly via idx_turns_ts.
+        if let Ok(mut st) = conn.prepare(
+            "SELECT session_id, seq, prompt_tok_est, ts_ms
+             FROM turns
+             WHERE prompt_tok_est > 0
+             ORDER BY ts_ms DESC, seq DESC
+             LIMIT 4096",
+        ) {
+            let mut seen_raw: HashMap<String, usize> = HashMap::new();
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) {
+                for (raw_sid, seq, tok, ts_ms) in rows.flatten() {
+                    if let Some(&best_seq) = seen_raw.get(&raw_sid) {
+                        if seq <= best_seq {
+                            continue;
+                        }
+                    }
+                    seen_raw.insert(raw_sid.clone(), seq);
+                    let sid = normalize_context_sid(&raw_sid);
+                    if sid.is_empty() {
+                        continue;
+                    }
+                    match by_sid.get(&sid) {
+                        Some(&(_, prev_ts)) if prev_ts >= ts_ms => {}
+                        _ => {
+                            by_sid.insert(sid, (tok, ts_ms));
+                        }
+                    }
+                    if seen_raw.len() >= 128 && by_sid.len() >= 96 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let has_otel: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='otel_events')", [], |r| r.get(0))
+        .unwrap_or(false);
+    if has_otel {
+        if let Ok(mut st) = conn.prepare(
+            "SELECT ts_ms, harness, attrs_json FROM otel_events
+             WHERE attrs_json IS NOT NULL
+             ORDER BY id DESC LIMIT 2048",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (ts_ms, harness, attrs_raw) in rows.flatten() {
+                    let Ok(attrs) = serde_json::from_str::<Value>(&attrs_raw) else { continue };
+                    let Some(sid) = attrs
+                        .get("session.id")
+                        .or_else(|| attrs.get("conversation.id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let est = if harness.as_deref() == Some("codex") || attrs.get("input_token_count").is_some() {
+                        let inp = attrs.get("input_token_count").and_then(Value::as_u64).unwrap_or(0);
+                        let cached = attrs.get("cached_token_count").and_then(Value::as_u64).unwrap_or(0);
+                        inp.max(cached)
+                    } else {
+                        let inp = attrs.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let cr = attrs.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let cw = attrs.get("cache_creation_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        inp + cr + cw
+                    };
+                    if est == 0 {
+                        continue;
+                    }
+                    match by_sid.get(sid) {
+                        Some(&(_, prev_ts)) if prev_ts >= ts_ms => {}
+                        _ => {
+                            by_sid.insert(sid.to_owned(), (est, ts_ms));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ranked: Vec<(String, u64, i64)> = by_sid
+        .into_iter()
+        .map(|(sid, (tok, ts))| (sid, tok, ts))
+        .collect();
+    ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(64);
+
+    let fmt_iso = |ms: i64| -> String {
+        Timestamp::from_millisecond(ms)
+            .unwrap_or_else(|_| Timestamp::now())
+            .to_string()
+    };
+    let now_str = Timestamp::now().to_string();
+    let mut sessions_map = serde_json::Map::with_capacity(ranked.len());
+    for (sid, prompt_tok_est, ts_ms) in ranked {
+        sessions_map.insert(
+            sid,
+            json!({
+                "prompt_tok_est": prompt_tok_est,
+                "updated_at": fmt_iso(ts_ms),
+            }),
+        );
+    }
+    let payload = json!({
+        "schema": 1,
+        "updated_at": now_str,
+        "sessions": sessions_map,
+    });
+    let mut bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+
+    let target = dir.join("context.json");
+    if let Ok(existing) = fs::read(&target) {
+        if let Ok(prev) = serde_json::from_slice::<Value>(&existing) {
+            if prev.get("sessions") == payload.get("sessions") {
+                return Ok(false);
+            }
+        }
+    }
+
+    let tmp = dir.join(format!(".context.json.{}.tmp", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    f.write_all(&bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {}: {e}", target.display())
+    })?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1122,8 +1469,9 @@ mod tests {
         let db_path = dir.join("trace.db");
         let mut cache = QuotaCache::new(&dir);
         fs::create_dir_all(cache.path.parent().unwrap()).unwrap();
-        let conn = open_hook_db(&db_path).unwrap();
-        let mut writer = open_hook_db(&db_path).unwrap();
+        let conn = open_db(&db_path).unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(25)).unwrap();
+        let mut writer = open_db(&db_path).unwrap();
         let pending = cache.path.with_extension("tmp");
         let mut snapshot = serde_json::json!({"accounts": {
             "agy": {"active": true, "provider": "antigravity", "fetched_at": 123,
@@ -1255,5 +1603,109 @@ mod tests {
         assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         drop(conn);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn agent_stack_quota_path_resolution_and_context_publish() {
+        let home = std::env::temp_dir().join(format!("traka-stack-db-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+
+        // 1. Default legacy fallback when nothing exists
+        assert_eq!(
+            resolve_quota_path_with_env(&home, |_| None),
+            home.join(".local/share/traka/quota-cache.json")
+        );
+
+        // 2. Legacy file exists
+        let legacy = home.join(".local/share/traka/quota-cache.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, b"{}").unwrap();
+        assert_eq!(resolve_quota_path_with_env(&home, |_| None), legacy);
+
+        // 3. agent-stack/quota.json takes priority over legacy
+        let xdg = home.join("xdg-state");
+        let stack_dir = xdg.join("agent-stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let stack_quota = stack_dir.join("quota.json");
+        fs::write(&stack_quota, b"{}").unwrap();
+        let env_xdg = |k: &str| match k {
+            "XDG_STATE_HOME" => Some(xdg.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(resolve_quota_path_with_env(&home, env_xdg), stack_quota);
+
+        // 4. TRAKA_QUOTA_CACHE env var takes top priority
+        let custom = home.join("custom-quota.json");
+        assert_eq!(
+            resolve_quota_path_with_env(&home, |k| match k {
+                "TRAKA_QUOTA_CACHE" => Some(custom.as_os_str().to_os_string()),
+                "XDG_STATE_HOME" => Some(xdg.as_os_str().to_os_string()),
+                _ => None,
+            }),
+            custom
+        );
+
+        // 5. Context publisher: skips when agent-stack dir absent and TRAKA_PUBLISH_CONTEXT!=1
+        let conn = open_db(&home.join("trace.db")).unwrap();
+        assert!(!publish_context_with_env(&conn, &home, |_| None).unwrap());
+        assert!(!home.join(".local/state/agent-stack/context.json").exists());
+
+        // Populate 70 sessions + 1 fresher live otel event to test 64-session cap & SID normalization
+        for i in 0..68 {
+            let sid = format!("claude:sess-{i:03}");
+            conn.execute(
+                "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
+                 cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est)
+                 VALUES (?1, 0, 'claude', ?2, 100, 0, 0, 0, 10, 0, ?3)",
+                params![sid, 1_700_000_000_000i64 + i * 1000, 1000 + i],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
+             cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est)
+             VALUES ('codex:rollout-2026-12-25T10-00-00-d1a04e82-d296-4739-92fd-2bdb21fa8617', 0, 'codex', 1700000900000, 100, 0, 0, 0, 10, 0, 42000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO otel_events (ts_ms, harness, kind, name, attrs_json)
+             VALUES (1700000950000, 'codex', 'log', 'codex.api_request',
+             '{\"conversation.id\":\"d1a04e82-d296-4739-92fd-2bdb21fa8617\",\"input_token_count\":55000,\"cached_token_count\":40000}')",
+            [],
+        )
+        .unwrap();
+
+        // Publish via existing XDG agent-stack dir
+        assert!(publish_context_with_env(&conn, &home, env_xdg).unwrap());
+        // Second call without DB changes is a no-op
+        assert!(!publish_context_with_env(&conn, &home, env_xdg).unwrap());
+
+        let ctx_path = stack_dir.join("context.json");
+        assert_eq!(fs::metadata(&ctx_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+        assert_eq!(parsed["schema"], 1);
+        let sessions = parsed["sessions"].as_object().unwrap();
+        assert_eq!(sessions.len(), 64);
+        // Live otel_events updated the normalized Codex UUID from 42000 -> 55000
+        assert_eq!(
+            sessions["d1a04e82-d296-4739-92fd-2bdb21fa8617"]["prompt_tok_est"],
+            55000
+        );
+        // Oldest claude sessions were evicted by the 64-session cap
+        assert!(!sessions.contains_key("sess-000"));
+        assert!(sessions.contains_key("sess-067"));
+
+        // Forced publish via TRAKA_PUBLISH_CONTEXT=1 creates default agent-stack dir
+        assert!(publish_context_with_env(&conn, &home, |k| match k {
+            "TRAKA_PUBLISH_CONTEXT" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap());
+        assert!(home.join(".local/state/agent-stack/context.json").is_file());
+
+        drop(conn);
+        fs::remove_dir_all(&home).unwrap();
     }
 }

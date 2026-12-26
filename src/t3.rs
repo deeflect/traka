@@ -1,6 +1,7 @@
 //! Incremental watermarked ingester for T3 Code's local `t3-events.ndjson` bridge.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -13,11 +14,34 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde_json::Value;
 
 use crate::db::{
-    finalize_session, parse_ts_ms, upsert_session, FileMeta, SessionData, ToolRow, TurnRow,
+    agent_stack_dir_with_env, finalize_session, host_env, parse_ts_ms, resolve_zstd,
+    upsert_session, FileMeta, SessionData, ToolRow, TurnRow,
 };
 
-pub fn default_events_path(home: &Path) -> PathBuf {
-    home.join(".local/share/traka/t3-events.ndjson")
+pub fn resolve_events_path(home: &Path) -> PathBuf {
+    resolve_events_path_with_env(home, |k| host_env(home, k))
+}
+
+pub fn resolve_events_path_with_env(
+    home: &Path,
+    env_fn: impl Fn(&str) -> Option<OsString>,
+) -> PathBuf {
+    if let Some(override_path) = env_fn("T3CODE_LOCAL_TELEMETRY_LOG").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_path);
+    }
+    let stack_dir = agent_stack_dir_with_env(home, &env_fn);
+    let stack_events = stack_dir.join("events.ndjson");
+    let traka_events = home.join(".local/share/traka/t3-events.ndjson");
+    let legacy_events = home.join(".local/share/harness-trace/t3-events.ndjson");
+    for cand in [&stack_events, &traka_events, &legacy_events] {
+        if cand.is_file() || cand.parent().is_some_and(|p| p.join("archive").is_dir()) {
+            return cand.clone();
+        }
+    }
+    if stack_dir.is_dir() {
+        return stack_events;
+    }
+    traka_events
 }
 
 pub fn normalize_harness(driver: &str) -> String {
@@ -133,11 +157,10 @@ pub struct T3IngestStats {
 }
 
 const ROTATE_BYTES: u64 = 50 * 1024 * 1024;
-const ZSTD: &str = "/opt/homebrew/bin/zstd";
 type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub fn ingest(conn: &mut Connection, home: &Path, full: bool) -> Result<T3IngestStats, String> {
-    let path = default_events_path(home);
+    let path = resolve_events_path(home);
     let rotate = conn.path().map(Path::new) == Some(crate::db::default_db_path(home).as_path());
     ingest_path(conn, &path, full, rotate.then_some(ROTATE_BYTES)).map_err(|e| e.to_string())
 }
@@ -182,13 +205,63 @@ fn chunks(dir: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
 /// Delete up to `limit` T3 events older than 90 days, the `live_events` retention, in one short statement.
 /// Turn and tool traces are never pruned: reopening a thread rebuilds its turns, tokens and cost from all of them.
 pub fn prune(conn: &Connection, now_ms: i64, limit: u32) -> rusqlite::Result<usize> {
+    let cutoff = now_ms - 90 * 86_400_000;
+    let has_expired: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM t3_events WHERE ts_ms < ?1
+           AND event NOT IN ('provider.turn.trace', 'provider.tool.trace') LIMIT 1)",
+        [cutoff],
+        |r| r.get(0),
+    )?;
+    if !has_expired {
+        return Ok(0);
+    }
     conn.execute(
         "DELETE FROM t3_events WHERE id IN (
              SELECT id FROM t3_events WHERE ts_ms < ?1
                AND event NOT IN ('provider.turn.trace', 'provider.tool.trace')
              LIMIT ?2)",
-        params![now_ms - 90 * 86_400_000, limit],
+        params![cutoff, limit],
     )
+}
+
+fn needs_ingest_work(
+    conn: &Connection,
+    live: &Path,
+    chunks: &BTreeMap<PathBuf, String>,
+) -> ResultBox<bool> {
+    if live.ends_with(".local/share/traka/t3-events.ndjson") {
+        let has_legacy: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE harness='t3' AND path LIKE '%/harness-trace/%')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_legacy {
+            return Ok(true);
+        }
+    }
+    let live_mark = watermark(conn, live)?;
+    if live.try_exists()? {
+        let meta = fs::metadata(live)?;
+        let id = identity(&meta);
+        let up_to_date = live_mark
+            .as_ref()
+            .is_some_and(|(prev, _, offset)| same_inode(prev, &id) && *offset == meta.len());
+        if !up_to_date {
+            return Ok(true);
+        }
+    }
+    for (raw, id) in chunks {
+        if live_mark.as_ref().is_some_and(|m| same_inode(&m.0, id)) {
+            return Ok(true);
+        }
+        if raw.try_exists()? {
+            return Ok(true);
+        }
+        if watermark(conn, raw)?.is_none_or(|m| m.1 != -1) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn ingest_path(conn: &mut Connection, live: &Path, full: bool, limit: Option<u64>) -> ResultBox<T3IngestStats> {
@@ -204,6 +277,9 @@ fn ingest_path(conn: &mut Connection, live: &Path, full: bool, limit: Option<u64
     for pass in 0..2 {
         let chunks = chunks(&dir)?;
         if chunks.is_empty() && !live.try_exists()? { break; }
+        if !full && pass == 0 && !needs_ingest_work(conn, live, &chunks)? {
+            break;
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if full && pass == 0 {
             tx.execute("DELETE FROM t3_events", [])?;
@@ -279,7 +355,8 @@ fn index_compressed(tx: &Transaction, raw: &Path, id: &str, stats: &mut T3Ingest
     let mark = watermark(tx, raw)?;
     if mark.as_ref().is_some_and(|m| m.1 == -1) { return Ok(()); }
     let offset = mark.map_or(0, |m| m.2);
-    let mut child = Command::new(ZSTD).args(["-qdc"]).arg(raw.with_extension("ndjson.zst"))
+    let zstd = resolve_zstd();
+    let mut child = Command::new(&zstd).args(["-qdc"]).arg(raw.with_extension("ndjson.zst"))
         .stdout(Stdio::piped()).spawn()?;
     let mut stream = child.stdout.take().ok_or("missing zstd output")?;
     let indexed = (|| -> ResultBox<()> {
@@ -305,8 +382,9 @@ fn seal(conn: &Connection, raw: &Path) -> ResultBox<()> {
     }
     let tmp = raw.with_extension("zst.tmp");
     let output = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    let status = Command::new(ZSTD).args(["-qc", "--check"]).arg(raw).stdout(output.try_clone()?).status()?;
-    if !status.success() || !Command::new(ZSTD).arg("-qt").arg(&tmp).status()?.success() {
+    let zstd = resolve_zstd();
+    let status = Command::new(&zstd).args(["-qc", "--check"]).arg(raw).stdout(output.try_clone()?).status()?;
+    if !status.success() || !Command::new(&zstd).arg("-qt").arg(&tmp).status()?.success() {
         return Err("T3 archive verification failed; raw chunk retained".into());
     }
     output.sync_all()?;
@@ -480,28 +558,28 @@ fn index_reader(tx: &Transaction, path: &Path, id: &str, mtime_ms: i64,
                 }
                 "provider.tool.trace" => {
                     if let (Some(h), Some(p)) = (harness.as_deref(), props) {
-                        let tool_name = p
-                            .get("toolName")
-                            .and_then(Value::as_str)
-                            .or_else(|| p.get("toolType").and_then(Value::as_str));
-                        let tool_ts = p
-                            .get("completedAt")
-                            .and_then(Value::as_str)
-                            .and_then(parse_ts_ms)
-                            .or_else(|| p.get("startedAt").and_then(Value::as_str).and_then(parse_ts_ms))
-                            .unwrap_or(ts_ms);
-                        let is_err = p.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                        insert_live
-                            .execute(params![
-                                tool_ts,
-                                h,
-                                session_id.as_deref(),
-                                tool_name,
-                                duration_ms,
-                                i64::from(is_err),
-                            ])
-                            .map_err(|e| e.to_string())?;
                         if !has_native_session_parser(h) {
+                            let tool_name = p
+                                .get("toolName")
+                                .and_then(Value::as_str)
+                                .or_else(|| p.get("toolType").and_then(Value::as_str));
+                            let tool_ts = p
+                                .get("completedAt")
+                                .and_then(Value::as_str)
+                                .and_then(parse_ts_ms)
+                                .or_else(|| p.get("startedAt").and_then(Value::as_str).and_then(parse_ts_ms))
+                                .unwrap_or(ts_ms);
+                            let is_err = p.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                            insert_live
+                                .execute(params![
+                                    tool_ts,
+                                    h,
+                                    session_id.as_deref(),
+                                    tool_name,
+                                    duration_ms,
+                                    i64::from(is_err),
+                                ])
+                                .map_err(|e| e.to_string())?;
                             if let Some(sid) = session_id.as_deref() {
                                 touched_sessions.insert((h.to_owned(), sid.to_owned()));
                             }
@@ -907,7 +985,7 @@ mod tests {
         assert_eq!(ingest_path(&mut db, &live, false, Some(100)).unwrap().events, 2);
         assert!(!raw.exists());
         let sealed = raw.with_extension("ndjson.zst");
-        let decoded = Command::new(ZSTD).arg("-dc").arg(&sealed).output().unwrap();
+        let decoded = Command::new(resolve_zstd()).arg("-dc").arg(&sealed).output().unwrap();
         assert!(decoded.status.success());
         assert_eq!(decoded.stdout, [first.as_slice(), late.as_slice()].concat());
         assert_eq!(ingest_path(&mut secondary, &live, false, None).unwrap().events, 2);
@@ -1115,5 +1193,92 @@ mod tests {
             fs::metadata(&live).unwrap().len());
         assert_eq!(ingest_path(&mut db, &live, false, None).unwrap(), T3IngestStats::default());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_stack_events_path_fallback_and_skips_native_t3_tool_live_rows() {
+        let home = std::env::temp_dir().join(format!("traka-t3-stack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+
+        // 1. Default when nothing exists
+        assert_eq!(
+            resolve_events_path_with_env(&home, |_| None),
+            home.join(".local/share/traka/t3-events.ndjson")
+        );
+
+        // 2. Legacy harness-trace fallback
+        let legacy = home.join(".local/share/harness-trace/t3-events.ndjson");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, b"").unwrap();
+        assert_eq!(resolve_events_path_with_env(&home, |_| None), legacy);
+
+        // 3. traka/t3-events.ndjson overrides harness-trace
+        let traka_ev = home.join(".local/share/traka/t3-events.ndjson");
+        fs::create_dir_all(traka_ev.parent().unwrap()).unwrap();
+        fs::write(&traka_ev, b"").unwrap();
+        assert_eq!(resolve_events_path_with_env(&home, |_| None), traka_ev);
+
+        // 4. agent-stack/events.ndjson overrides traka/t3-events.ndjson
+        let stack_dir = home.join("custom-stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let stack_ev = stack_dir.join("events.ndjson");
+        fs::write(&stack_ev, b"").unwrap();
+        let env_stack = |k: &str| match k {
+            "AGENT_STACK_STATE_DIR" => Some(stack_dir.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(resolve_events_path_with_env(&home, env_stack), stack_ev);
+
+        // 5. T3CODE_LOCAL_TELEMETRY_LOG overrides everything
+        let explicit = home.join("explicit-events.ndjson");
+        assert_eq!(
+            resolve_events_path_with_env(&home, |k| match k {
+                "T3CODE_LOCAL_TELEMETRY_LOG" => Some(explicit.as_os_str().to_os_string()),
+                "AGENT_STACK_STATE_DIR" => Some(stack_dir.as_os_str().to_os_string()),
+                _ => None,
+            }),
+            explicit
+        );
+
+        // 6. Native harnesses (claudeAgent, codex, antigravity) do NOT insert duplicate t3-tool rows in live_events
+        let lines = [
+            serde_json::json!({
+                "ts": "2026-12-25T12:00:00Z",
+                "event": "provider.tool.trace",
+                "properties": { "driver": "claudeAgent", "providerThreadId": "c1", "toolName": "Bash", "durationMs": 50 }
+            }).to_string(),
+            serde_json::json!({
+                "ts": "2026-12-25T12:00:01Z",
+                "event": "provider.tool.trace",
+                "properties": { "driver": "codex", "providerThreadId": "cx1", "toolName": "exec_command", "durationMs": 60 }
+            }).to_string(),
+            serde_json::json!({
+                "ts": "2026-12-25T12:00:02Z",
+                "event": "provider.tool.trace",
+                "properties": { "driver": "antigravity", "providerThreadId": "a1", "toolName": "read_file", "durationMs": 20 }
+            }).to_string(),
+            serde_json::json!({
+                "ts": "2026-12-25T12:00:03Z",
+                "event": "provider.tool.trace",
+                "properties": { "driver": "grok", "providerThreadId": "g1", "toolName": "search", "durationMs": 90 }
+            }).to_string(),
+        ].join("\n") + "\n";
+        fs::write(&stack_ev, lines).unwrap();
+
+        let mut db = open_db(&home.join("trace.db")).unwrap();
+        let st = ingest_path(&mut db, &stack_ev, false, None).unwrap();
+        assert_eq!(st.events, 4);
+        let t3_tool_harnesses: String = db
+            .query_row(
+                "SELECT COALESCE(group_concat(harness), '') FROM live_events WHERE event = 't3-tool'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(t3_tool_harnesses, "grok");
+
+        drop(db);
+        fs::remove_dir_all(&home).unwrap();
     }
 }

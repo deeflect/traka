@@ -1,19 +1,64 @@
 //! Best-effort hook receiver for live tool timing, approval wait, and quota capture.
+//! `traka hook` appends a single compact JSON line via `O_APPEND` to `hook-queue.ndjson`
+//! without ever opening `trace.db`; `otel-listen` and `traka sync` drain the queue atomically.
 
-use std::io::{self, Read};
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use rusqlite::{params, Connection};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::db::{ingest_quota_cache, open_hook_db};
+use crate::db::traka_state_dir;
 
-pub fn run_hook(home: &Path, db_path: &Path, harness: &str, event: &str) {
-    // Always exit 0 and print nothing to stdout so hooks never block or break any harness.
-    let _ = run_hook_inner(home, db_path, harness, event);
+pub fn hook_queue_path(home: &Path) -> PathBuf {
+    traka_state_dir(home).join("hook-queue.ndjson")
+}
+
+fn hook_draining_path(home: &Path) -> PathBuf {
+    traka_state_dir(home).join("hook-queue.draining.ndjson")
+}
+
+pub fn run_hook(home: &Path, harness: &str, event: &str) {
+    run_hook_with_io(home, harness, event, io::stdin().lock(), io::stdout().lock());
+}
+
+pub fn run_hook_with_io(
+    home: &Path,
+    harness: &str,
+    event: &str,
+    stdin: impl Read,
+    mut stdout: impl Write,
+) {
+    // Always exit 0. AGY parses stdout strictly as protojson `{}`; Claude/Codex expect empty stdout.
+    let _ = enqueue_hook(home, harness, event, stdin);
+    if harness.eq_ignore_ascii_case("agy") {
+        let _ = stdout.write_all(b"{}\n");
+        let _ = stdout.flush();
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Serialize, Deserialize)]
+struct QueuedHook {
+    ts_ms: i64,
+    harness: String,
+    event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quota: Vec<(String, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -121,20 +166,128 @@ fn is_error(payload: &Value, event: &str) -> bool {
     event.contains("failure") || ["error", "is_error"].iter().any(|key| payload.get(key).and_then(Value::as_bool) == Some(true))
 }
 
-fn run_hook_inner(home: &Path, db_path: &Path, harness: &str, event: &str) -> Result<(), String> {
-    let payload = read_payload(io::stdin().lock());
-    let now_ms = Timestamp::now().as_millisecond();
-    let session_id = pick_str(&payload, SESSION_IDS);
-    let tool_name = pick_str(&payload, TOOL_NAMES);
-    let is_error = is_error(&payload, event);
-
-    let conn = open_hook_db(db_path).map_err(|e| e.to_string())?;
-    record_hook_event(&conn, now_ms, harness, event, session_id, tool_name, is_error)?;
-    ingest_inline_quota(&conn, now_ms, harness, &payload);
-    if event == "stop" {
-        let _ = ingest_quota_cache(&conn, home);
+fn extract_inline_quota(v: &Value) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    if let Some(rl) = v.get("rate_limits").and_then(Value::as_object) {
+        for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
+            if let Some(used) = rl.get(key).and_then(|w| w.get("used_percentage")).and_then(Value::as_f64) {
+                out.push((label.to_owned(), (100.0 - used).clamp(0.0, 100.0)));
+            }
+        }
     }
-    Ok(())
+    if let Some(frac) = v.pointer("/quota/remaining_fraction").and_then(Value::as_f64) {
+        out.push(("live".to_owned(), (frac * 100.0).clamp(0.0, 100.0)));
+    }
+    out
+}
+
+fn enqueue_hook(home: &Path, harness: &str, event: &str, stdin: impl Read) -> Result<(), String> {
+    let payload = read_payload(stdin);
+    let item = QueuedHook {
+        ts_ms: Timestamp::now().as_millisecond(),
+        harness: harness.to_owned(),
+        event: event.to_owned(),
+        session_id: pick_str(&payload, SESSION_IDS).map(ToOwned::to_owned),
+        tool_name: pick_str(&payload, TOOL_NAMES).map(ToOwned::to_owned),
+        is_error: is_error(&payload, event),
+        quota: extract_inline_quota(&payload),
+    };
+    let mut line = serde_json::to_vec(&item).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+
+    let path = hook_queue_path(home);
+    if let Some(parent) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    if let Ok(meta) = file.metadata() {
+        if (meta.permissions().mode() & 0o777) != 0o600 {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    file.write_all(&line).map_err(|e| e.to_string())
+}
+
+/// Atomically renames `hook-queue.ndjson` to `hook-queue.draining.ndjson`, drains all events
+/// into `live_events` (and `quota_samples`) inside a single transaction, and removes the draining file.
+/// Callers (`otel-listen` and `traka sync`) hold `trace.db.lock` to serialize drainers.
+pub fn drain_hook_queue(conn: &Connection, home: &Path) -> Result<usize, String> {
+    let queue = hook_queue_path(home);
+    let draining = hook_draining_path(home);
+    let mut total = 0usize;
+
+    // Recover any unfinished draining batch from an interrupted run before rotating a fresh queue.
+    if draining.is_file() {
+        total += drain_file(conn, &draining)?;
+    }
+
+    match fs::metadata(&queue) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(total),
+        Ok(m) if m.len() == 0 => return Ok(total),
+        Err(e) => return Err(format!("stat {}: {e}", queue.display())),
+        Ok(_) => {}
+    }
+
+    match fs::rename(&queue, &draining) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(total),
+        Err(e) => return Err(format!("rename {}: {e}", queue.display())),
+    }
+
+    total += drain_file(conn, &draining)?;
+    Ok(total)
+}
+
+fn drain_file(conn: &Connection, path: &Path) -> Result<usize, String> {
+    let file = match File::open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        other => other.map_err(|e| format!("open {}: {e}", path.display()))?,
+    };
+    let mut entries = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(item) = serde_json::from_str::<QueuedHook>(trimmed) {
+            entries.push(item);
+        }
+    }
+    let count = entries.len();
+    if count > 0 {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        for item in &entries {
+            record_hook_event(
+                &tx,
+                item.ts_ms,
+                &item.harness,
+                &item.event,
+                item.session_id.as_deref(),
+                item.tool_name.as_deref(),
+                item.is_error,
+            )?;
+            for (label, left) in &item.quota {
+                let _ = tx.execute(
+                    "INSERT OR IGNORE INTO quota_samples (ts_ms, provider, window_label, pct_left)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![item.ts_ms, item.harness, label, left],
+                );
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    let _ = fs::remove_file(path);
+    Ok(count)
 }
 
 pub fn record_hook_event(
@@ -205,30 +358,10 @@ pub fn record_hook_event(
     Ok(())
 }
 
-fn ingest_inline_quota(conn: &Connection, now_ms: i64, harness: &str, v: &Value) {
-    if let Some(rl) = v.get("rate_limits").and_then(Value::as_object) {
-        for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
-            if let Some(used) = rl.get(key).and_then(|w| w.get("used_percentage")).and_then(Value::as_f64) {
-                let left = (100.0 - used).clamp(0.0, 100.0);
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO quota_samples (ts_ms, provider, window_label, pct_left) VALUES (?1, ?2, ?3, ?4)",
-                    params![now_ms, harness, label, left],
-                );
-            }
-        }
-    }
-    if let Some(frac) = v.pointer("/quota/remaining_fraction").and_then(Value::as_f64) {
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO quota_samples (ts_ms, provider, window_label, pct_left) VALUES (?1, ?2, 'live', ?3)",
-            params![now_ms, harness, (frac * 100.0).clamp(0.0, 100.0)],
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::db::{default_db_path, open_db};
 
     #[test]
     fn projects_large_payloads_and_all_metadata_aliases() {
@@ -266,57 +399,99 @@ mod tests {
         assert!(is_error(&Value::Null, "post-tool-use-failure"));
 
         let payload = read_payload(br#"{"rate_limits":{"five_hour":{"used_percentage":20},"seven_day":{"used_percentage":110}},"quota":{"remaining_fraction":0.3}}"#.as_slice());
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE quota_samples (ts_ms, provider, window_label, pct_left)").unwrap();
-        ingest_inline_quota(&conn, 1001, "claude", &payload);
-        for (label, left) in [("5h", 80.0), ("7d", 0.0), ("live", 30.0)] {
-            let pct: f64 = conn.query_row("SELECT pct_left FROM quota_samples WHERE window_label = ?", [label], |row| row.get(0)).unwrap();
-            assert_eq!(pct, left);
-        }
+        let extracted = extract_inline_quota(&payload);
+        assert_eq!(
+            extracted,
+            vec![("5h".into(), 80.0), ("7d".into(), 0.0), ("live".into(), 30.0)]
+        );
     }
 
     #[test]
-    fn initializes_missing_live_tables_without_migrating_and_bounds_busy_wait() {
-        let dir = std::env::temp_dir().join(format!("traka-hook-busy-{}", std::process::id()));
-        let db = dir.join("trace.db");
-        let mut writer = open_hook_db(&db).unwrap();
-        let sessions: i64 = writer.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0)).unwrap();
-        let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!((sessions, version), (0, crate::db::SCHEMA_VERSION));
-        writer.execute_batch("DROP TABLE files; CREATE TABLE files (legacy_value TEXT); INSERT INTO files VALUES ('keep');
-                              DROP TABLE quota_samples; PRAGMA user_version = 1").unwrap();
-        let hook = open_hook_db(&db).unwrap();
-        let value: String = hook.query_row("SELECT legacy_value FROM files", [], |row| row.get(0)).unwrap();
-        assert_eq!(value, "keep");
-        let version: i64 = hook.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(version, 1);
-        hook.execute("INSERT INTO quota_samples VALUES (1, 'claude', 'live', 50)", []).unwrap();
-        let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let now = Instant::now();
-        let hook = open_hook_db(&db).unwrap();
-        assert!(record_hook_event(&hook, 1001, "claude", "stop", Some("session"), None, false).is_err());
-        assert!(now.elapsed() < Duration::from_millis(50), "hook took {:?}", now.elapsed());
-        tx.rollback().unwrap();
-        record_hook_event(&hook, 1001, "claude", "stop", Some("session"), None, false).unwrap();
-        hook.execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
-             INSERT INTO live_events (ts_ms, harness, event) SELECT 1, 'claude', 'stop' FROM n;
-             INSERT INTO live_events (ts_ms, harness, event) VALUES (1, 'codex', 'stop');",
-        ).unwrap();
-        record_hook_event(&hook, 100 * 86_400_000, "claude", "stop", Some("session"), None, false).unwrap();
-        let expired: i64 = hook.query_row("SELECT COUNT(*) FROM live_events WHERE ts_ms = 1", [], |row| row.get(0)).unwrap();
-        assert_eq!(expired, 45);
-        drop(hook);
-        drop(writer);
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn agy_hook_prints_json_object_and_claude_codex_stay_silent() {
+        let home = std::env::temp_dir().join(format!("traka-hook-proto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+
+        for (harness, input, expected_out) in [
+            ("agy", br#"{"conversationId":"c1","toolCall":{"name":"read_file"}}"#.as_slice(), "{}\n"),
+            ("AGY", b"not valid json".as_slice(), "{}\n"),
+            ("claude", br#"{"session_id":"s1","tool_name":"Bash"}"#.as_slice(), ""),
+            ("codex", br#"{"thread_id":"t1","toolName":"shell"}"#.as_slice(), ""),
+        ] {
+            let mut out = Vec::new();
+            run_hook_with_io(&home, harness, "pre-tool-use", input, &mut out);
+            assert_eq!(String::from_utf8(out).unwrap(), expected_out, "harness={harness}");
+        }
+        // Must NEVER create or open trace.db during hook execution!
+        assert!(!default_db_path(&home).exists());
+        assert!(hook_queue_path(&home).is_file());
+        assert_eq!(
+            fs::metadata(hook_queue_path(&home)).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn hook_queue_append_and_atomic_drain_recovers_draining_and_computes_timings() {
+        let home = std::env::temp_dir().join(format!("traka-hook-queue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+
+        // Simulate a leftover draining file from an earlier interrupted drain
+        let draining = hook_draining_path(&home);
+        fs::create_dir_all(draining.parent().unwrap()).unwrap();
+        fs::write(
+            &draining,
+            "{\"ts_ms\":1000,\"harness\":\"claude\",\"event\":\"permission-request\",\"session_id\":\"s1\",\"tool_name\":\"Bash\"}\n",
+        )
+        .unwrap();
+
+        // Append live hooks concurrently/sequentially into hook-queue.ndjson without touching DB
+        let mut out = Vec::new();
+        run_hook_with_io(
+            &home,
+            "claude",
+            "pre-tool-use",
+            br#"{"session_id":"s1","tool_name":"Bash","rate_limits":{"five_hour":{"used_percentage":25}}}"#.as_slice(),
+            &mut out,
+        );
+        assert!(out.is_empty());
+        run_hook_with_io(
+            &home,
+            "claude",
+            "post-tool-use",
+            br#"{"session_id":"s1","tool_name":"Bash","is_error":true}"#.as_slice(),
+            &mut out,
+        );
+        assert!(!default_db_path(&home).exists(), "hook must never touch trace.db");
+
+        let conn = open_db(&default_db_path(&home)).unwrap();
+        assert_eq!(drain_hook_queue(&conn, &home).unwrap(), 3);
+        assert!(!hook_queue_path(&home).exists());
+        assert!(!draining.exists());
+        // Second drain when queue is absent does 0 work
+        assert_eq!(drain_hook_queue(&conn, &home).unwrap(), 0);
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM live_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 3);
+        let is_err: i64 = conn
+            .query_row("SELECT is_error FROM live_events WHERE event='post-tool-use'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(is_err, 1);
+        let pct_left: f64 = conn
+            .query_row("SELECT pct_left FROM quota_samples WHERE provider='claude' AND window_label='5h'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pct_left, 75.0);
+
+        drop(conn);
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
     fn computes_tool_duration_and_approval_wait() {
         let dir = std::env::temp_dir().join(format!("traka-hook-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
         let db = dir.join("trace.db");
-        let conn = open_hook_db(&db).unwrap();
+        let conn = open_db(&db).unwrap();
 
         record_hook_event(&conn, 1000, "claude", "permission-request", Some("s1"), Some("Bash"), false).unwrap();
         record_hook_event(&conn, 3500, "claude", "pre-tool-use", Some("s1"), Some("Bash"), false).unwrap();
@@ -343,6 +518,6 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(false_timings, 0);
-        std::fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

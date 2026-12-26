@@ -1,8 +1,12 @@
 //! Opt-in local OTLP HTTP/JSON listener (`traka otel-listen`) and config helper (`otel-env`).
 
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::thread;
 use std::time::Duration;
 
@@ -10,10 +14,30 @@ use jiff::Timestamp;
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
-use crate::db::{open_db, QuotaCache};
-use crate::t3;
+use crate::db::{lock_db, open_db, publish_context, QuotaCache};
+use crate::{live, t3};
+
+pub(crate) fn format_otel_env_warning(existing: Option<&str>, port: u16) -> Option<String> {
+    let val = existing.map(str::trim).filter(|s| !s.is_empty())?;
+    let trimmed = val.trim_end_matches('/');
+    if trimmed == format!("http://127.0.0.1:{port}") || trimmed == format!("http://localhost:{port}") {
+        Some(format!(
+            "warning: OTEL_EXPORTER_OTLP_ENDPOINT is already set ({val}); if teeing to an upstream collector, run `traka otel-listen --port {port} --forward <url>`"
+        ))
+    } else {
+        Some(format!(
+            "warning: OTEL_EXPORTER_OTLP_ENDPOINT is already set to {val}; run `traka otel-listen --port {port} --forward {val}` to tee telemetry without losing your existing collector"
+        ))
+    }
+}
 
 pub fn print_env(port: u16) {
+    if let Some(warn) = format_otel_env_warning(
+        std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().as_deref(),
+        port,
+    ) {
+        eprintln!("{warn}");
+    }
     println!("# Claude Code (~/.claude/settings.json env or shell):");
     println!("export CLAUDE_CODE_ENABLE_TELEMETRY=1");
     println!("export OTEL_EXPORTER_OTLP_PROTOCOL=http/json");
@@ -36,19 +60,170 @@ pub fn print_env(port: u16) {
 }
 
 const MAX_OTLP_BODY: usize = 4 * 1024 * 1024;
+const FORWARD_QUEUE_CAP: usize = 64;
+
+pub fn otel_lock_path(db_path: &Path) -> Option<PathBuf> {
+    let s = db_path.as_os_str();
+    if s.is_empty() || s == OsStr::new(":memory:") {
+        return None;
+    }
+    let mut os = s.to_os_string();
+    os.push(".otel.lock");
+    Some(PathBuf::from(os))
+}
+
+pub(crate) fn acquire_listener_lock(db_path: &Path) -> Result<Option<File>, String> {
+    let Some(lock_path) = otel_lock_path(db_path) else {
+        return Ok(None);
+    };
+    if let Some(parent) = lock_path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.set_len(0);
+            let _ = writeln!(file, "{}", std::process::id());
+            let _ = file.flush();
+            Ok(Some(file))
+        }
+        Err(TryLockError::WouldBlock) => {
+            Err(format!("another otel-listen already holds {}", lock_path.display()))
+        }
+        Err(TryLockError::Error(e)) => Err(format!("lock {}: {e}", lock_path.display())),
+    }
+}
+
+/// Non-blocking probe returning true iff a live `otel-listen` process holds `<db_path>.otel.lock`.
+pub fn is_listener_active(db_path: &Path) -> bool {
+    let Some(lock_path) = otel_lock_path(db_path) else {
+        return false;
+    };
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => true,
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
+struct ForwardJob {
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+pub(crate) struct Forwarder {
+    base_url: String,
+    tx: SyncSender<ForwardJob>,
+}
+
+pub(crate) fn validate_forward_url(raw: &str, listen_port: u16) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid --forward URL {raw:?}: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!("--forward URL must use http:// or https:// ({raw})"));
+    }
+    let is_loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    let path = parsed.path().trim_end_matches('/');
+    if parsed.scheme() == "http"
+        && is_loopback
+        && parsed.port_or_known_default() == Some(listen_port)
+        && (path.is_empty() || matches!(path, "/v1/logs" | "/v1/metrics" | "/v1/traces"))
+    {
+        return Err(format!(
+            "--forward URL {raw} points back to this listener on port {listen_port}"
+        ));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+pub(crate) fn build_forward_target(base: &str, req_path: &str) -> String {
+    if base.ends_with(req_path) {
+        base.to_owned()
+    } else {
+        format!("{base}{req_path}")
+    }
+}
+
+impl Forwarder {
+    pub(crate) fn spawn(raw_url: &str, listen_port: u16) -> Result<Self, String> {
+        let base_url = validate_forward_url(raw_url, listen_port)?;
+        let (tx, rx) = sync_channel::<ForwardJob>(FORWARD_QUEUE_CAP);
+        thread::spawn(move || {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .http_status_as_error(false)
+                .build()
+                .into();
+            while let Ok(job) = rx.recv() {
+                let mut req = agent.post(&job.url);
+                let mut has_ct = false;
+                for (k, v) in &job.headers {
+                    if k.eq_ignore_ascii_case("content-type") {
+                        has_ct = true;
+                    }
+                    req = req.header(k, v);
+                }
+                if !has_ct {
+                    req = req.header("Content-Type", "application/json");
+                }
+                let _ = req.send(&job.body[..]);
+            }
+        });
+        Ok(Self { base_url, tx })
+    }
+
+    fn try_forward(&self, req_path: &str, headers: &[(String, String)], body: &[u8]) {
+        // Best-effort drop-on-full: never block the local OTLP receiver path.
+        let _ = self.tx.try_send(ForwardJob {
+            url: build_forward_target(&self.base_url, req_path),
+            headers: headers.to_vec(),
+            body: body.to_vec(),
+        });
+    }
+}
 
 fn open_ingest_db(quota_db: &Path) -> Option<Connection> {
     open_db(quota_db).ok()
 }
 
-pub fn listen(home: &Path, db_path: &Path, port: u16) -> Result<(), String> {
+pub fn listen(home: &Path, db_path: &Path, port: u16, forward: Option<&str>) -> Result<(), String> {
+    let forwarder = match forward {
+        Some(url) => Some(Forwarder::spawn(url, port)?),
+        None => None,
+    };
     let conn = open_db(db_path)?;
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
-    eprintln!(
-        "traka otel-listen on http://{addr} (db {})",
-        db_path.display()
-    );
+    let _daemon_lock = acquire_listener_lock(db_path)?;
+    match &forwarder {
+        Some(fwd) => eprintln!(
+            "traka otel-listen on http://{addr} -> {} (db {})",
+            fwd.base_url,
+            db_path.display()
+        ),
+        None => eprintln!(
+            "traka otel-listen on http://{addr} (db {})",
+            db_path.display()
+        ),
+    }
 
     let mut quota = QuotaCache::new(home);
     let quota_db = db_path.to_owned();
@@ -59,13 +234,24 @@ pub fn listen(home: &Path, db_path: &Path, port: u16) -> Result<(), String> {
         loop {
             conn = conn.or_else(|| open_ingest_db(&quota_db));
             if let Some(conn) = &mut conn {
+                let _guard = lock_db(&quota_db);
+                if let Err(e) = live::drain_hook_queue(conn, &t3_home) {
+                    eprintln!("hook queue drain: {e}");
+                }
                 quota.ingest(conn);
                 if let Err(e) = t3::ingest(conn, &t3_home, false) {
                     eprintln!("T3 ingest: {e}");
                 }
+                if let Err(e) = publish_context(conn, &t3_home) {
+                    eprintln!("context publish: {e}");
+                }
                 ticks = ticks.wrapping_add(1);
                 if ticks.is_multiple_of(15) {
-                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                    let mut wal = quota_db.as_os_str().to_os_string();
+                    wal.push("-wal");
+                    if fs::metadata(PathBuf::from(wal)).is_ok_and(|m| m.len() > 0) {
+                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                    }
                 }
             }
             thread::sleep(Duration::from_secs(60));
@@ -75,7 +261,7 @@ pub fn listen(home: &Path, db_path: &Path, port: u16) -> Result<(), String> {
     for stream in listener.incoming().flatten() {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut reader = BufReader::new(stream);
-        let status = handle_request(&conn, &mut reader);
+        let status = handle_request_with(db_path, &conn, &mut reader, forwarder.as_ref());
         let _ = write!(
             reader.into_inner(),
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
@@ -84,7 +270,17 @@ pub fn listen(home: &Path, db_path: &Path, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn handle_request(conn: &Connection, reader: &mut impl BufRead) -> &'static str {
+    handle_request_with(Path::new(":memory:"), conn, reader, None)
+}
+
+fn handle_request_with(
+    db_path: &Path,
+    conn: &Connection,
+    reader: &mut impl BufRead,
+    forwarder: Option<&Forwarder>,
+) -> &'static str {
     const BAD_REQUEST: &str = "400 Bad Request";
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
@@ -94,14 +290,19 @@ fn handle_request(conn: &Connection, reader: &mut impl BufRead) -> &'static str 
     let Some("POST") = request.next() else {
         return BAD_REQUEST;
     };
-    let kind = match request.next() {
-        Some("/v1/logs") => "log",
-        Some("/v1/metrics") => "metric",
-        Some("/v1/traces") => "span",
+    let Some(req_path) = request.next() else {
+        return BAD_REQUEST;
+    };
+    let kind = match req_path {
+        "/v1/logs" => "log",
+        "/v1/metrics" => "metric",
+        "/v1/traces" => "span",
         _ => return "404 Not Found",
     };
+    let req_path = req_path.to_owned();
     let mut content_len = None;
     let mut chunked = false;
+    let mut fwd_headers: Vec<(String, String)> = Vec::new();
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -112,18 +313,28 @@ fn handle_request(conn: &Connection, reader: &mut impl BufRead) -> &'static str 
         let Some((key, val)) = line.split_once(':') else {
             return BAD_REQUEST;
         };
-        if key.eq_ignore_ascii_case("content-length") {
-            let Ok(len) = val.trim().parse::<usize>() else {
+        let key_trim = key.trim();
+        let val_trim = val.trim();
+        if key_trim.eq_ignore_ascii_case("content-length") {
+            let Ok(len) = val_trim.parse::<usize>() else {
                 return BAD_REQUEST;
             };
             if content_len.replace(len).is_some() {
                 return BAD_REQUEST;
             }
-        } else if key.eq_ignore_ascii_case("transfer-encoding") {
-            if chunked || !val.trim().eq_ignore_ascii_case("chunked") {
+        } else if key_trim.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !val_trim.eq_ignore_ascii_case("chunked") {
                 return BAD_REQUEST;
             }
             chunked = true;
+        } else if forwarder.is_some()
+            && !matches!(
+                key_trim.to_ascii_lowercase().as_str(),
+                "host" | "connection" | "accept-encoding"
+            )
+            && fwd_headers.len() < 16
+        {
+            fwd_headers.push((key_trim.to_owned(), val_trim.to_owned()));
         }
     }
     let body = if chunked {
@@ -145,6 +356,10 @@ fn handle_request(conn: &Connection, reader: &mut impl BufRead) -> &'static str 
         }
         body
     };
+    if let Some(fwd) = forwarder {
+        fwd.try_forward(&req_path, &fwd_headers, &body);
+    }
+    let _guard = lock_db(db_path);
     match ingest_otlp_json(conn, kind, &body) {
         Ok(_) => "200 OK",
         Err(IngestError::Payload) => BAD_REQUEST,
@@ -202,8 +417,9 @@ impl From<rusqlite::Error> for IngestError {
     }
 }
 
-// ~66 B attrs/row: 100k rows stay ~15 MB; at Dec 2026 rates that is ~14h, not ~6h.
+// 100k overall ceiling (~15 MB); metrics are separately capped so high-rate gauges/histograms never evict logs/spans.
 const MAX_OTLP_ROWS: i64 = 100_000;
+const MAX_OTLP_METRIC_ROWS: i64 = 20_000;
 const MAX_ATTRS_JSON: usize = 768;
 
 fn ingest_otlp_json(conn: &Connection, kind: &str, body: &[u8]) -> Result<usize, IngestError> {
@@ -237,12 +453,14 @@ fn ingest_otlp_json(conn: &Connection, kind: &str, body: &[u8]) -> Result<usize,
                 .and_then(nano_ms)
                 .or_else(|| record.get("observedTimeUnixNano").and_then(nano_ms))
                 .unwrap_or(now_ms);
+            let mut severity_num = None;
             if kind == "log" {
                 if let Some(severity) = record
                     .get("severityNumber")
                     .and_then(Value::as_u64)
                     .filter(|n| (1..=24).contains(n))
                 {
+                    severity_num = Some(severity);
                     attrs.insert("severity_number".into(), severity.into());
                 }
             }
@@ -267,6 +485,16 @@ fn ingest_otlp_json(conn: &Connection, kind: &str, body: &[u8]) -> Result<usize,
                     "cached_token_count",
                 ],
             );
+            // Drop unnamed non-error internal logs so null-name tracing spam never evicts real telemetry.
+            if kind == "log"
+                && name.is_none()
+                && severity_num.is_none_or(|s| s < 17)
+                && status.is_none()
+                && duration.is_none()
+                && tokens.is_none()
+            {
+                return Ok(());
+            }
             let attrs_json = (!attrs.is_empty())
                 .then(|| Value::Object(attrs).to_string())
                 .filter(|s| s.len() <= MAX_ATTRS_JSON);
@@ -327,28 +555,34 @@ fn ingest_otlp_json(conn: &Connection, kind: &str, body: &[u8]) -> Result<usize,
                                     if !point.is_object() {
                                         return Err(IngestError::Payload);
                                     }
-                                    insert(
-                                        harness,
-                                        Some(name),
-                                        point,
-                                        metric_attrs(name, data, point),
-                                    )?;
+                                    let attrs = metric_attrs(name, data, point);
+                                    if !attrs.contains_key("value")
+                                        && !attrs.contains_key("count")
+                                        && !attrs.contains_key("sum")
+                                    {
+                                        continue;
+                                    }
+                                    insert(harness, Some(name), point, attrs)?;
                                 }
                             }
                         }
                         _ => {
-                            let name = record.get("name").and_then(Value::as_str).filter(|name| {
-                                matches!(
-                                    *name,
-                                    "claude_code.interaction"
-                                        | "claude_code.llm_request"
-                                        | "claude_code.hook"
-                                        | "claude_code.tool"
-                                        | "claude_code.tool.blocked_on_user"
-                                        | "claude_code.tool.execution"
-                                )
-                            });
-                            insert(harness, name, record, numeric_attrs(record))?;
+                            let Some(name) =
+                                record.get("name").and_then(Value::as_str).filter(|name| {
+                                    matches!(
+                                        *name,
+                                        "claude_code.interaction"
+                                            | "claude_code.llm_request"
+                                            | "claude_code.hook"
+                                            | "claude_code.tool"
+                                            | "claude_code.tool.blocked_on_user"
+                                            | "claude_code.tool.execution"
+                                    )
+                                })
+                            else {
+                                continue;
+                            };
+                            insert(harness, Some(name), record, numeric_attrs(record))?;
                         }
                     }
                 }
@@ -357,6 +591,17 @@ fn ingest_otlp_json(conn: &Connection, kind: &str, body: &[u8]) -> Result<usize,
     }
 
     if count > 0 {
+        if kind == "metric" {
+            tx.prepare_cached(
+                "DELETE FROM otel_events
+                 WHERE kind = 'metric'
+                   AND id <= COALESCE(
+                       (SELECT id FROM otel_events WHERE kind = 'metric' ORDER BY id DESC LIMIT 1 OFFSET ?1),
+                       0
+                   )",
+            )?
+            .execute([MAX_OTLP_METRIC_ROWS])?;
+        }
         // shortcut: gaps from individual row deletions can leave fewer survivors, use exact row counts if needed.
         tx.prepare_cached(
             "DELETE FROM otel_events WHERE id <= (SELECT MAX(id) FROM otel_events) - ?1",
@@ -444,10 +689,29 @@ fn event_name(name: &str) -> Option<&str> {
     }
 }
 
+fn is_noisy_codex_metric(tail: &str) -> bool {
+    tail.split('.').any(|seg| {
+        matches!(
+            seg,
+            "sqlite"
+                | "db"
+                | "state_db"
+                | "websocket"
+                | "ws"
+                | "websocket_frame"
+                | "websocket_ping"
+                | "otel"
+                | "tokio"
+        ) || seg.starts_with("websocket_")
+            || seg.starts_with("sqlite_")
+    })
+}
+
 fn metric_name(name: &str) -> bool {
     name.len() <= 96
         && name.split_once('.').is_some_and(|(namespace, tail)| {
             matches!(namespace, "claude_code" | "codex")
+                && !(namespace == "codex" && is_noisy_codex_metric(tail))
                 && tail.split('.').all(|part| {
                     part.starts_with(|c: char| c.is_ascii_lowercase())
                         && part
@@ -563,6 +827,7 @@ fn metric_attrs(name: &str, data: &Value, point: &Value) -> Map<String, Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Read;
 
     fn log_batch(logs: Value) -> Value {
         json!({"resourceLogs": [{"scopeLogs": [{"logRecords": logs}]}]})
@@ -638,6 +903,11 @@ mod tests {
                 "severityNumber": 17,
                 "timeUnixNano": 0
             },
+            {
+                "body": {"stringValue": "unnamed internal debug noise"},
+                "eventName": "codex.internal.debug",
+                "severityNumber": 9
+            },
             {"body": {"stringValue": "codex.sse_event"}}
         ]));
         let before = Timestamp::now().as_millisecond();
@@ -674,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn stores_metric_values_and_safe_dimensions() {
+    fn stores_metric_values_and_filters_noisy_codex_internal_metrics() {
         let conn = open_db(Path::new(":memory:")).unwrap();
         let body = json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [
             {"name": "claude_code.token.usage", "sum": {"aggregationTemporality": 2, "dataPoints": [{
@@ -683,7 +953,12 @@ mod tests {
                     {"key": "user.email", "value": {"stringValue": "private-identity"}}
                 ]
             }]}},
+            {"name": "codex.turn.duration_ms", "histogram": {"dataPoints": [{"count": "2", "sum": 6.5}]}},
             {"name": "codex.sqlite.logs.write.duration_ms", "histogram": {"dataPoints": [{"count": "2", "sum": 6.5}]}},
+            {"name": "codex.websocket.frame.bytes", "sum": {"dataPoints": [{"asInt": "1024"}]}},
+            {"name": "", "gauge": {"dataPoints": [{"asDouble": 1.0}]}},
+            {"gauge": {"dataPoints": [{"asDouble": 1.0}]}},
+            {"name": "codex.turn.empty", "gauge": {"dataPoints": [{}]}},
             {"name": "codex.private message", "gauge": {"dataPoints": [{"asDouble": 1.0}]}},
             {"name": format!("codex.{}", "a".repeat(500)), "gauge": {"dataPoints": [{"asDouble": 1.0}]}}
         ]}]}]});
@@ -701,7 +976,7 @@ mod tests {
                 json!({"aggregation_temporality": 2, "type": "cacheRead", "value": 630}),
             ),
             (
-                "codex.sqlite.logs.write.duration_ms",
+                "codex.turn.duration_ms",
                 json!({"count": 2, "sum": 6.5}),
             ),
         ] {
@@ -712,6 +987,47 @@ mod tests {
                 attrs
             );
         }
+
+        // Unnamed spans are also dropped
+        let spans = json!({"resourceSpans": [{"scopeSpans": [{"spans": [
+            {"name": "codex.internal.poll"},
+            {"name": "claude_code.tool.execution"}
+        ]}]}]});
+        assert_eq!(
+            ingest_otlp_json(&conn, "span", spans.to_string().as_bytes()).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn metric_cap_never_evicts_log_events() {
+        let conn = open_db(Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO otel_events (ts_ms, harness, kind, name) VALUES (1, 'claude', 'log', 'claude_code.api_request')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < ?1)
+             INSERT INTO otel_events (ts_ms, harness, kind, name) SELECT n, 'codex', 'metric', 'codex.turn.duration_ms' FROM ids",
+            [MAX_OTLP_METRIC_ROWS + 50],
+        )
+        .unwrap();
+        let metric_body = json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+            {"name": "codex.turn.duration_ms", "gauge": {"dataPoints": [{"asInt": "10"}]}}
+        ]}]}]});
+        assert_eq!(
+            ingest_otlp_json(&conn, "metric", metric_body.to_string().as_bytes()).unwrap(),
+            1
+        );
+        let log_survivors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM otel_events WHERE kind = 'log'", [], |r| r.get(0))
+            .unwrap();
+        let metric_survivors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM otel_events WHERE kind = 'metric'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(log_survivors, 1);
+        assert_eq!(metric_survivors, MAX_OTLP_METRIC_ROWS);
     }
 
     #[test]
@@ -719,11 +1035,15 @@ mod tests {
         let conn = open_db(Path::new(":memory:")).unwrap();
         conn.execute(
             "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < ?1)
-             INSERT INTO otel_events (id, ts_ms, kind) SELECT n, 0, 'log' FROM ids",
+             INSERT INTO otel_events (id, ts_ms, kind, name) SELECT n, 0, 'log', 'codex.sse_event' FROM ids",
             [MAX_OTLP_ROWS],
         )
         .unwrap();
-        let body = log_batch(json!([{}, {}])).to_string();
+        let body = log_batch(json!([
+            {"eventName": "codex.sse_event"},
+            {"eventName": "codex.sse_event"}
+        ]))
+        .to_string();
         let ingest = || ingest_otlp_json(&conn, "log", body.as_bytes()).unwrap();
         let bounds = || {
             conn.query_row(
@@ -763,7 +1083,11 @@ mod tests {
             );
             handle_request(&conn, &mut std::io::Cursor::new(req))
         };
-        let fails = log_batch(json!([{}, {"eventName": "codex.api_request"}])).to_string();
+        let fails = log_batch(json!([
+            {"eventName": "codex.sse_event"},
+            {"eventName": "codex.api_request"}
+        ]))
+        .to_string();
         assert_eq!(send(&fails), "500 Internal Server Error");
         assert_eq!(
             send(&log_batch(json!([{}, 1])).to_string()),
@@ -834,5 +1158,100 @@ mod tests {
         let mut cur = std::io::Cursor::new(&chunked[..]);
         let decoded = decode_chunked(&mut cur, MAX_OTLP_BODY).unwrap();
         assert_eq!(decoded, br#"{"resourceLogs":[]}"#);
+    }
+
+    #[test]
+    fn otel_env_warns_when_endpoint_is_set_and_forward_tees_without_blocking() {
+        assert!(format_otel_env_warning(None, 4318).is_none());
+        assert!(format_otel_env_warning(Some("   "), 4318).is_none());
+        let w = format_otel_env_warning(Some("https://otel.langfuse.example"), 4318).unwrap();
+        assert!(w.contains("--forward https://otel.langfuse.example"));
+        assert!(validate_forward_url("http://127.0.0.1:4318", 4318).is_err());
+        assert!(validate_forward_url("http://localhost:4318/v1/logs", 4318).is_err());
+
+        // Start a tiny mock upstream OTLP collector on an ephemeral port
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let (done_tx, done_rx) = sync_channel::<(String, Vec<u8>)>(1);
+        thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut len = 0usize;
+            let mut auth = String::new();
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h == "\n" || h.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse().unwrap_or(0);
+                    } else if k.trim().eq_ignore_ascii_case("authorization") {
+                        auth = v.trim().to_owned();
+                    }
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let _ = reader.into_inner().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = done_tx.send((format!("{req_line}|{auth}"), body));
+        });
+
+        let fwd = Forwarder::spawn(&format!("http://127.0.0.1:{up_port}"), 4318).unwrap();
+        let conn = open_db(Path::new(":memory:")).unwrap();
+        let payload = log_batch(json!([{"eventName": "codex.api_request"}])).to_string();
+        let raw_req = format!(
+            "POST /v1/logs HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let status = handle_request_with(
+            Path::new(":memory:"),
+            &conn,
+            &mut std::io::Cursor::new(raw_req),
+            Some(&fwd),
+        );
+        assert_eq!(status, "200 OK");
+        let (meta, forwarded_body) = done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(meta.starts_with("POST /v1/logs "));
+        assert!(meta.ends_with("|Bearer tok"));
+        assert_eq!(forwarded_body, payload.as_bytes());
+
+        // Drop-on-full check: saturate a dummy bounded queue and prove handle_request_with never blocks
+        let (full_tx, _hold_rx) = sync_channel::<ForwardJob>(1);
+        let saturated = Forwarder {
+            base_url: "http://127.0.0.1:9".into(),
+            tx: full_tx,
+        };
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            let req = format!(
+                "POST /v1/logs HTTP/1.1\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            );
+            assert_eq!(
+                handle_request_with(Path::new(":memory:"), &conn, &mut std::io::Cursor::new(req), Some(&saturated)),
+                "200 OK"
+            );
+        }
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn listener_daemon_flock_detects_active_instance() {
+        let dir = std::env::temp_dir().join(format!("traka-otel-flock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("trace.db");
+        assert!(!is_listener_active(&db));
+        let guard = acquire_listener_lock(&db).unwrap();
+        assert!(is_listener_active(&db));
+        assert!(acquire_listener_lock(&db).is_err());
+        drop(guard);
+        assert!(!is_listener_active(&db));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

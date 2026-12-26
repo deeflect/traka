@@ -102,7 +102,7 @@ pub fn parse_file(path: &Path) -> Result<SessionData, String> {
 
     let mut child: Option<Child> = None;
     let reader: Box<dyn Read> = if name.ends_with(".zst") {
-        let mut c = Command::new("/opt/homebrew/bin/zstd").args(["-dc", "--quiet"]).arg(path).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        let mut c = Command::new(crate::db::resolve_zstd()).args(["-dc", "--quiet"]).arg(path).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
             .map_err(|e| format!("zstd: {e}"))?;
         let Some(stdout) = c.stdout.take() else {
             let _ = c.wait();
@@ -445,17 +445,27 @@ pub fn ingest_codex_logs(conn: &Connection, home: &Path) -> usize {
     let Ok(rows) = st.query_map([last_ms], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) else {
         return 0;
     };
-    let Ok(mut ins) = conn.prepare(
-        "INSERT INTO harness_errors (harness, ts_ms, session_id, level, target, status_code, kind)
-         VALUES ('codex', ?1, NULL, ?2, ?3, NULL, 'codex_log')",
-    ) else {
+    let entries: Vec<(i64, String, String)> = rows.flatten().collect();
+    if entries.is_empty() {
         return 0;
-    };
+    }
+    let Ok(tx) = conn.unchecked_transaction() else { return 0 };
     let mut added = 0;
-    for (ts, level, target) in rows.flatten() {
-        if ins.execute(params![ts * 1000, level, target]).is_ok() {
-            added += 1;
+    {
+        let Ok(mut ins) = tx.prepare_cached(
+            "INSERT INTO harness_errors (harness, ts_ms, session_id, level, target, status_code, kind)
+             VALUES ('codex', ?1, NULL, ?2, ?3, NULL, 'codex_log')",
+        ) else {
+            return 0;
+        };
+        for (ts, level, target) in entries {
+            if ins.execute(params![ts * 1000, level, target]).is_ok() {
+                added += 1;
+            }
         }
+    }
+    if tx.commit().is_err() {
+        return 0;
     }
     added
 }
@@ -515,7 +525,7 @@ mod tests {
 
         // Verify .jsonl.zst streaming round-trip
         let zst_path = dir.join("rollout-2.jsonl.zst");
-        assert!(Command::new("/opt/homebrew/bin/zstd").args(["-q", "-o"]).arg(&zst_path).arg(&path).status().unwrap().success());
+        assert!(Command::new(crate::db::resolve_zstd()).args(["-q", "-o"]).arg(&zst_path).arg(&path).status().unwrap().success());
         let mut s2 = parse_file(&zst_path).unwrap();
         finalize_session(&mut s2);
         assert_eq!(s2.turns.len(), 1);

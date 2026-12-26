@@ -1,14 +1,16 @@
 //! Index nope's append-only decision and compaction logs.
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use jiff::{civil::DateTime, tz::TimeZone, Timestamp};
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Deserialize;
 
-use crate::db::{fnv_hex, parse_ts_ms};
+use crate::db::{agent_stack_dir_with_env, fnv_hex, host_env, parse_ts_ms};
 
 #[derive(Deserialize)]
 struct Decision<'a> {
@@ -81,41 +83,112 @@ fn compaction(tx: &Transaction, line: &str) -> rusqlite::Result<usize> {
     ])
 }
 
+fn head_hash(file: &mut File, limit: u64) -> std::io::Result<String> {
+    file.seek(SeekFrom::Start(0))?;
+    let cap = limit.min(256) as usize;
+    let mut buf = vec![0u8; cap];
+    let n = file.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(fnv_hex(&buf))
+}
+
+fn parse_nope_sid(sid: &str) -> Option<(&str, &str)> {
+    // Format: "<dev>:<ino>:<16-hex-head-hash>"
+    let (dev_ino, hash) = sid.rsplit_once(':')?;
+    dev_ino.split_once(':')?;
+    (hash.len() == 16).then_some((dev_ino, hash))
+}
+
+fn same_inode(a: &str, b: &str) -> bool {
+    matches!((a.split_once(':'), b.split_once(':')), (Some((_, x)), Some((_, y))) if x == y)
+}
+
 fn ingest_file(
     conn: &mut Connection,
     path: &Path,
     full: bool,
     insert: fn(&Transaction, &str) -> rusqlite::Result<usize>,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    let file = match File::open(path) {
+    let mut file = match File::open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         other => other?,
     };
     let meta = file.metadata()?;
     let mtime = i64::try_from(meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis())?;
     let size = meta.len();
-    let path = path.to_string_lossy();
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !full
-        && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE path=?1 AND mtime_ms=?2 AND size_bytes=?3)",
-            params![path, mtime, size],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
-        return Ok(0);
-    }
-    let mut added = 0;
-    for bytes in BufReader::new(file.take(size)).split(b'\n') {
-        let bytes = bytes?;
-        if let Ok(line) = std::str::from_utf8(&bytes) {
-            added += insert(&tx, line.trim_end_matches('\r'))?;
+    let cur_ino = format!("{}:{}", meta.dev(), meta.ino());
+    let path_str = path.to_string_lossy();
+
+    let mark: Option<(String, i64, u64)> = if full {
+        None
+    } else {
+        conn.query_row(
+            "SELECT session_id, mtime_ms, size_bytes FROM files WHERE path=?1",
+            [path_str.as_ref()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64)),
+        )
+        .optional()?
+    };
+
+    if let Some((ref prev_sid, prev_mtime, prev_offset)) = mark {
+        if prev_mtime == mtime
+            && prev_offset == size
+            && (prev_sid.is_empty()
+                || parse_nope_sid(prev_sid).is_some_and(|(ino, _)| same_inode(ino, &cur_ino)))
+        {
+            return Ok(0);
         }
     }
+
+    let mut start = 0u64;
+    if let Some((ref prev_sid, _, prev_offset)) = mark {
+        if prev_offset <= size && prev_offset > 0 {
+            if let Some((prev_ino, prev_hash)) = parse_nope_sid(prev_sid) {
+                if same_inode(prev_ino, &cur_ino) && head_hash(&mut file, prev_offset)? == prev_hash {
+                    if prev_offset == size {
+                        return Ok(0);
+                    }
+                    start = prev_offset;
+                }
+            }
+        }
+    }
+
+    let cur_head = head_hash(&mut file, size)?;
+    file.seek(SeekFrom::Start(start))?;
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut added = 0;
+    let mut reader = BufReader::new((&mut file).take(size - start));
+    let mut raw = Vec::new();
+    let mut committed = start;
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw)?;
+        if n == 0 {
+            break;
+        }
+        let ended_nl = raw.ends_with(b"\n");
+        let slice = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        if let Ok(line) = std::str::from_utf8(slice) {
+            added += insert(&tx, line.trim_end_matches('\r'))?;
+        }
+        if ended_nl {
+            committed += n as u64;
+        }
+    }
+    let stored_mtime = if committed == size { mtime } else { -1 };
+    let sid_tag = format!("{cur_ino}:{cur_head}");
     tx.execute(
         "INSERT OR REPLACE INTO files (path,harness,session_id,mtime_ms,size_bytes,indexed_at)
-        VALUES (?1,'nope','',?2,?3,?4)",
-        params![path, mtime, size, Timestamp::now().as_millisecond()],
+        VALUES (?1,'nope',?2,?3,?4,?5)",
+        params![
+            path_str,
+            sid_tag,
+            stored_mtime,
+            committed as i64,
+            Timestamp::now().as_millisecond()
+        ],
     )?;
     tx.commit()?;
     Ok(added)
@@ -129,13 +202,56 @@ pub fn state_dir(home: &Path) -> PathBuf {
     home.join(".agent-guard/state")
 }
 
+pub fn resolve_decisions_path(home: &Path) -> PathBuf {
+    resolve_decisions_path_with_env(home, |k| host_env(home, k))
+}
+
+pub fn resolve_decisions_path_with_env(
+    home: &Path,
+    env_fn: impl Fn(&str) -> Option<OsString>,
+) -> PathBuf {
+    if let Some(override_path) = env_fn("TRAKA_DECISIONS_LOG").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_path);
+    }
+    let stack_dir = agent_stack_dir_with_env(home, &env_fn);
+    let stack_decisions = stack_dir.join("decisions.ndjson");
+    let nope_decisions = home.join(".nope/state/decisions.jsonl");
+    let legacy_decisions = home.join(".agent-guard/state/decisions.jsonl");
+    for cand in [&stack_decisions, &nope_decisions, &legacy_decisions] {
+        if cand.is_file() {
+            return cand.clone();
+        }
+    }
+    if stack_dir.is_dir() {
+        return stack_decisions;
+    }
+    if home.join(".nope/state").is_dir() {
+        return nope_decisions;
+    }
+    if home.join(".agent-guard/state").is_dir() {
+        return legacy_decisions;
+    }
+    nope_decisions
+}
+
+pub fn resolve_compactions_path(home: &Path) -> PathBuf {
+    let stack_compactions = crate::db::agent_stack_dir(home).join("compactions.log");
+    if stack_compactions.is_file() {
+        return stack_compactions;
+    }
+    state_dir(home).join("compactions.log")
+}
+
 pub fn ingest(conn: &mut Connection, home: &Path, full: bool) -> Result<(usize, usize), String> {
-    let state = state_dir(home);
-    let mut guards = ingest_file(conn, &state.join("decisions.jsonl.old"), full, decision)
+    let decisions = resolve_decisions_path(home);
+    let mut old_os = decisions.as_os_str().to_os_string();
+    old_os.push(".old");
+    let decisions_old = PathBuf::from(old_os);
+    let mut guards = ingest_file(conn, &decisions_old, full, decision)
         .map_err(|e| format!("nope decisions.old: {e}"))?;
-    guards += ingest_file(conn, &state.join("decisions.jsonl"), full, decision)
+    guards += ingest_file(conn, &decisions, full, decision)
         .map_err(|e| format!("nope decisions: {e}"))?;
-    let compacts = ingest_file(conn, &state.join("compactions.log"), full, compaction)
+    let compacts = ingest_file(conn, &resolve_compactions_path(home), full, compaction)
         .map_err(|e| format!("nope compactions: {e}"))?;
     Ok((guards, compacts))
 }
@@ -207,5 +323,57 @@ mod tests {
         assert_eq!(ingest(&mut db, &home, false).unwrap(), (1, 0));
         drop(db);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn agent_stack_decisions_fallback_and_incremental_append() {
+        use std::io::Write;
+        let home = std::env::temp_dir().join(format!("traka-nope-stack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+
+        // 1. Legacy .agent-guard fallback
+        let guard_dec = home.join(".agent-guard/state/decisions.jsonl");
+        fs::create_dir_all(guard_dec.parent().unwrap()).unwrap();
+        fs::write(&guard_dec, b"").unwrap();
+        assert_eq!(resolve_decisions_path_with_env(&home, |_| None), guard_dec);
+
+        // 2. .nope/state/decisions.jsonl overrides .agent-guard
+        let nope_dec = home.join(".nope/state/decisions.jsonl");
+        fs::create_dir_all(nope_dec.parent().unwrap()).unwrap();
+        fs::write(&nope_dec, b"").unwrap();
+        assert_eq!(resolve_decisions_path_with_env(&home, |_| None), nope_dec);
+
+        // 3. agent-stack/decisions.ndjson overrides .nope/state
+        let stack_dec = home.join(".local/state/agent-stack/decisions.ndjson");
+        fs::create_dir_all(stack_dec.parent().unwrap()).unwrap();
+        let row1 = "{\"client\":\"claude\",\"hook\":\"guard\",\"outcome\":\"deny\",\"reason\":\"r1\",\"session\":\"s1\",\"time\":\"2026-12-25T10:00:00Z\"}\n";
+        fs::write(&stack_dec, row1).unwrap();
+        assert_eq!(resolve_decisions_path_with_env(&home, |_| None), stack_dec);
+
+        // 4. TRAKA_DECISIONS_LOG overrides everything
+        let custom = home.join("custom-decisions.ndjson");
+        assert_eq!(
+            resolve_decisions_path_with_env(&home, |k| match k {
+                "TRAKA_DECISIONS_LOG" => Some(custom.as_os_str().to_os_string()),
+                _ => None,
+            }),
+            custom
+        );
+
+        // 5. Incremental append tail-seek indexes only new tail lines and no-op does 0 writes
+        let mut db = crate::db::open_db(&home.join("trace.db")).unwrap();
+        assert_eq!(ingest(&mut db, &home, false).unwrap(), (1, 0));
+        assert_eq!(ingest(&mut db, &home, false).unwrap(), (0, 0));
+
+        let mut f = fs::OpenOptions::new().append(true).open(&stack_dec).unwrap();
+        f.write_all(b"{\"client\":\"codex\",\"hook\":\"guard\",\"outcome\":\"deny\",\"reason\":\"r2\",\"session\":\"s2\",\"time\":\"2026-12-25T10:01:00Z\"}\n").unwrap();
+        drop(f);
+        assert_eq!(ingest(&mut db, &home, false).unwrap(), (1, 0));
+        let cnt: i64 = db.query_row("SELECT COUNT(*) FROM guard_decisions", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt, 2);
+
+        drop(db);
+        fs::remove_dir_all(&home).unwrap();
     }
 }

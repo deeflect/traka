@@ -44,15 +44,26 @@ fn shm_path(db: &Path) -> PathBuf {
 
 fn with_db<T>(db: &Path, f: impl FnOnce(&Connection) -> T) -> Result<T, String> {
     // read_conn tolerates missing tables, so prove the file is SQLite before trusting an empty read.
-    let run = |c: Connection| {
-        c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
-        Ok(f(&c))
+    let check = |c: &Connection| -> Result<(), String> {
+        c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     };
     if !wal_path(db).is_file() {
         let uri = format!("file:{}?mode=ro&immutable=1", db.display());
-        return Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
-            .map_err(|e| e.to_string())
-            .and_then(run);
+        let c = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
+            .map_err(|e| e.to_string())?;
+        check(&c)?;
+        return Ok(f(&c));
+    }
+    // Attach directly read-only when shared-memory WAL index exists to avoid multi-hundred-MB temp copies.
+    if shm_path(db).is_file() {
+        if let Ok(c) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            let _ = c.busy_timeout(std::time::Duration::from_millis(250));
+            if check(&c).is_ok() {
+                return Ok(f(&c));
+            }
+        }
     }
     let tmp = std::env::temp_dir().join(format!("traka-agy-{}-{:?}", std::process::id(), std::thread::current().id()));
     let copy = tmp.join("c.db");
@@ -64,7 +75,9 @@ fn with_db<T>(db: &Path, f: impl FnOnce(&Connection) -> T) -> Result<T, String> 
             if shm_path(db).is_file() {
                 let _ = fs::copy(shm_path(db), shm_path(&copy));
             }
-            Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string()).and_then(run)
+            let c = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string())?;
+            check(&c)?;
+            Ok(f(&c))
         });
     let _ = fs::remove_dir_all(&tmp);
     out

@@ -166,16 +166,15 @@ fn inspect(home: &Path, path: &Path) -> Vec<Check> {
             Err(e) => add(name, "WARN", json!(e.to_string())),
         }
     }
-    let nope_state = nope::state_dir(home);
     for path in [
-        nope_state.join("decisions.jsonl"),
-        nope_state.join("compactions.log"),
-        t3::default_events_path(home),
+        nope::resolve_decisions_path(home),
+        nope::resolve_compactions_path(home),
+        t3::resolve_events_path(home),
     ] {
         let name = path.file_name().unwrap().to_string_lossy();
         add(
             &name,
-            if path.is_file() { "OK" } else { "WARN" },
+            if path.is_file() { "OK" } else { "INFO" },
             json!(path),
         );
     }
@@ -230,6 +229,9 @@ mod tests {
         assert_eq!(find("archive bytes").detail, 3);
         assert_eq!(find("user_version").detail, db::SCHEMA_VERSION);
         assert_eq!(find("guard_compactions").detail, 0);
+        assert_eq!(find("decisions.jsonl").status, "INFO");
+        assert_eq!(find("compactions.log").status, "INFO");
+        assert_eq!(find("t3-events.ndjson").status, "INFO");
         assert!(checks.iter().all(|c| c.status != "FAIL"));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!run(&home, &path, false));

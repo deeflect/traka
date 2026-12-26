@@ -7,6 +7,7 @@ mod codex;
 mod compress;
 mod db;
 mod doctor;
+mod install;
 mod live;
 mod nope;
 mod stats;
@@ -25,7 +26,10 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use jiff::Timestamp;
 
-use db::{file_stamp, finalize_session, home_dir, ingest_quota_cache, load_file_watermarks, open_db, upsert_session, FileMeta, SessionData};
+use db::{
+    file_stamp, finalize_session, home_dir, ingest_quota_cache, load_file_watermarks, lock_db,
+    open_db, publish_context, upsert_session, FileMeta, SessionData,
+};
 
 #[derive(Parser)]
 #[command(name = "traka", version, about = "Local telemetry, stats & friction radar for Claude Code, Codex, AGY, T3, and nope")]
@@ -45,6 +49,9 @@ enum Cmd {
         /// Re-index all files regardless of mtime/size watermarks
         #[arg(long)]
         full: bool,
+        /// Skip Keychain prompt text encryption (for headless/Linux environments)
+        #[arg(long)]
+        no_prompts: bool,
     },
     /// Compare telemetry with the preceding window of equal length
     Stats {
@@ -155,11 +162,32 @@ enum Cmd {
     OtelListen {
         #[arg(long, default_value_t = 4318)]
         port: u16,
+        /// Best-effort async tee of incoming OTLP payloads to an upstream collector URL
+        #[arg(long)]
+        forward: Option<String>,
     },
     /// Print env/config snippets for enabling native OTel in Claude Code and Codex
     OtelEnv {
         #[arg(long, default_value_t = 4318)]
         port: u16,
+    },
+    /// Additively wire traka hooks into installed harnesses (dry-run unless --apply)
+    Install {
+        /// Comma-separated subset of harnesses: claude,codex,agy
+        #[arg(long)]
+        only: Option<String>,
+        /// Write changes atomically (dry-run by default)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Remove traka hooks from harness configs (dry-run unless --apply)
+    Uninstall {
+        /// Comma-separated subset of harnesses: claude,codex,agy
+        #[arg(long)]
+        only: Option<String>,
+        /// Write changes atomically (dry-run by default)
+        #[arg(long)]
+        apply: bool,
     },
     /// Start opt-in HTTP/1.1 reverse proxy for byte-level KV prefix-diff forensics
     Proxy {
@@ -176,7 +204,7 @@ fn main() {
     let db_path = cli.db.unwrap_or_else(|| db::default_db_path(&home));
 
     let res = match cli.cmd {
-        Cmd::Sync { full } => cmd_sync(&home, &db_path, full),
+        Cmd::Sync { full, no_prompts } => cmd_sync(&home, &db_path, full, no_prompts),
         Cmd::Quality(opts) => quality::run(&home, &db_path, opts).map_err(|e|e.to_string()),
         Cmd::Stats { window } => stats::run(&db_path, &window, None),
         Cmd::Friction { window, limit } => stats::run(&db_path, &window, Some(limit)),
@@ -197,14 +225,16 @@ fn main() {
             compress::run(&home, &db_path, days, apply, include_brain, cold_archive_days, archive_dir.as_deref())
         }
         Cmd::Hook { harness, event } => {
-            live::run_hook(&home, &db_path, &harness, &event);
+            live::run_hook(&home, &harness, &event);
             Ok(())
         }
-        Cmd::OtelListen { port } => otel::listen(&home, &db_path, port),
+        Cmd::OtelListen { port, forward } => otel::listen(&home, &db_path, port, forward.as_deref()),
         Cmd::OtelEnv { port } => {
             otel::print_env(port);
             Ok(())
         }
+        Cmd::Install { only, apply } => install::run_install(&home, only.as_deref(), apply).map(|_| ()),
+        Cmd::Uninstall { only, apply } => install::run_uninstall(&home, only.as_deref(), apply).map(|_| ()),
         Cmd::Proxy { port, upstream } => proxy::run_proxy(&db_path, port, &upstream),
     };
     if let Err(e) = res {
@@ -213,7 +243,7 @@ fn main() {
     }
 }
 
-fn cmd_sync(home: &Path, db_path: &Path, full: bool) -> Result<(), String> {
+fn cmd_sync(home: &Path, db_path: &Path, full: bool, no_prompts: bool) -> Result<(), String> {
     let started = Instant::now();
     let mut conn = open_db(db_path)?;
     let watermarks = if full { Default::default() } else { load_file_watermarks(&conn)? };
@@ -279,33 +309,50 @@ fn cmd_sync(home: &Path, db_path: &Path, full: bool) -> Result<(), String> {
     });
 
     let items = parsed.into_inner().unwrap_or_else(|e| e.into_inner());
-    let prompt_key = if items.iter().any(|(_, s)| !s.prompt_rows.is_empty()) {
+    let prompt_key = if !no_prompts && items.iter().any(|(_, s)| !s.prompt_rows.is_empty()) {
         Some(prompts::PromptKey::load_or_create()?)
     } else {
         None
     };
-    let indexed_at = Timestamp::now().as_millisecond();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let mut prompt_count = 0usize;
-    for (meta, session) in &items {
-        prompt_count += session.prompt_rows.len();
-        upsert_session(&tx, meta, session, indexed_at, prompt_key.as_ref())
-            .map_err(|e| format!("upsert {}: {e}", session.id))?;
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    db::tighten_db_perms(db_path);
 
-    let quota_added = ingest_quota_cache(&conn, home);
-    let t3_stats = t3::ingest(&mut conn, home, full)?;
+    let _db_guard = lock_db(db_path)?;
+    let hooks_drained = live::drain_hook_queue(&conn, home)?;
+
+    let mut prompt_count = 0usize;
+    if !items.is_empty() {
+        let indexed_at = Timestamp::now().as_millisecond();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for (meta, session) in &items {
+            prompt_count += session.prompt_rows.len();
+            upsert_session(&tx, meta, session, indexed_at, prompt_key.as_ref())
+                .map_err(|e| format!("upsert {}: {e}", session.id))?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        db::tighten_db_perms(db_path);
+    }
+
+    let listener_live = !full && otel::is_listener_active(db_path);
+    let (quota_added, t3_stats) = if listener_live {
+        (0, t3::T3IngestStats::default())
+    } else {
+        let q = ingest_quota_cache(&conn, home);
+        let t = t3::ingest(&mut conn, home, full)?;
+        (q, t)
+    };
     // One bounded delete per 15-minute sync keeps the write lock short; a backlog drains over a few runs.
     if let Err(e) = t3::prune(&conn, Timestamp::now().as_millisecond(), 5_000) {
         eprintln!("T3 prune: {e}");
     }
     let (guards, compacts) = nope::ingest(&mut conn, home, full)?;
     let log_errs = codex::ingest_codex_logs(&conn, home);
+    if let Err(e) = publish_context(&conn, home) {
+        eprintln!("context publish: {e}");
+    }
+    drop(_db_guard);
+
     let db_bytes = std::fs::metadata(db_path).map_or(0, |m| m.len());
     println!(
-        "sync: indexed {} file(s), +{prompt_count} prompt(s), skipped {skipped} unchanged, +{} quota, +{} t3 ({} session(s), {} bad line(s) skipped), +{guards} guard(s), +{compacts} compact(s), +{log_errs} codex log err(s) in {:.2}s (db {})",
+        "sync: indexed {} file(s), +{prompt_count} prompt(s), skipped {skipped} unchanged, +{hooks_drained} hook(s), +{} quota, +{} t3 ({} session(s), {} bad line(s) skipped), +{guards} guard(s), +{compacts} compact(s), +{log_errs} codex log err(s) in {:.2}s (db {})",
         items.len(),
         quota_added + t3_stats.quota,
         t3_stats.events,
@@ -337,12 +384,65 @@ mod tests {
         conn.execute("INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok, cache_write_5m_tok,
             cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est) VALUES ('codex:rollout-bad', 0, 'codex', 1, 0, 0, 0, 0, 0, 0, 0)", []).unwrap();
         drop(conn);
-        cmd_sync(&home, &db_path, false).unwrap();
+        cmd_sync(&home, &db_path, false, true).unwrap();
         let conn = open_db(&db_path).unwrap();
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(count("SELECT COUNT(*) FROM sessions WHERE id='' OR id LIKE 'agy:%'"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM turns WHERE session_id='codex:rollout-bad'"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM files"), 0);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn noop_sync_leaves_wal_untouched_and_skips_t3_when_listener_active() {
+        let home = std::env::temp_dir().join(format!("traka-noop-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let claude_dir = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("s1.jsonl"),
+            r#"{"type":"user","timestamp":"2026-11-20T10:00:00Z","message":{"role":"user","content":"hello"}}
+{"type":"assistant","timestamp":"2026-11-20T10:00:01Z","requestId":"r1","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":20}}}"#,
+        )
+        .unwrap();
+
+        let db_path = home.join("trace.db");
+        // First sync with --no-prompts indexes without Keychain and stores text_enc = NULL
+        cmd_sync(&home, &db_path, false, true).unwrap();
+        let conn = open_db(&db_path).unwrap();
+        let enc_count: i64 = conn
+            .query_row("SELECT COUNT(text_enc) FROM prompts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(enc_count, 0);
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        drop(conn);
+
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let wal_before = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        assert_eq!(wal_before, 0);
+
+        // No-op sync must perform zero SQLite writes (WAL stays 0 bytes!)
+        cmd_sync(&home, &db_path, false, true).unwrap();
+        let wal_after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        assert_eq!(wal_after, 0, "no-op sync dirtied WAL ({wal_after} bytes)");
+
+        // When otel-listen holds live lock, sync skips t3::ingest + QuotaCache
+        let t3_log = t3::resolve_events_path(&home);
+        std::fs::create_dir_all(t3_log.parent().unwrap()).unwrap();
+        std::fs::write(&t3_log, "{\"event\":\"sample\",\"ts\":\"2026-12-11T00:00:00Z\"}\n").unwrap();
+        let listener_guard = otel::acquire_listener_lock(&db_path).unwrap();
+        cmd_sync(&home, &db_path, false, true).unwrap();
+        let conn = open_db(&db_path).unwrap();
+        let t3_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM t3_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(t3_cnt, 0, "sync should skip t3::ingest while otel-listen is active");
+        drop(listener_guard);
+        drop(conn);
+
+        cmd_sync(&home, &db_path, false, true).unwrap();
+        let conn = open_db(&db_path).unwrap();
+        let t3_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM t3_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(t3_cnt, 1);
+        drop(conn);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }
