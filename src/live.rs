@@ -247,46 +247,152 @@ pub fn drain_hook_queue(conn: &Connection, home: &Path) -> Result<usize, String>
     Ok(total)
 }
 
+const MAX_HOOK_LINE_BYTES: usize = 4 * 1024 * 1024;
+const DRAIN_BATCH_SIZE: usize = 512;
+
+enum BoundedHookLine { Eof, Line, Oversized }
+
+fn read_bounded_hook_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedHookLine> {
+    buf.clear();
+    let (mut total_bytes, mut oversized) = (0u64, false);
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(if total_bytes == 0 {
+                BoundedHookLine::Eof
+            } else if oversized {
+                BoundedHookLine::Oversized
+            } else {
+                BoundedHookLine::Line
+            });
+        }
+        let (content_len, take_len, has_nl) = match memchr::memchr(b'\n', chunk) {
+            Some(i) => (i, i + 1, true),
+            None => (chunk.len(), chunk.len(), false),
+        };
+        total_bytes += take_len as u64;
+        if !oversized {
+            if buf.len() + content_len <= max_bytes {
+                buf.extend_from_slice(&chunk[..take_len]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+        }
+        reader.consume(take_len);
+        if has_nl {
+            return Ok(if oversized { BoundedHookLine::Oversized } else { BoundedHookLine::Line });
+        }
+    }
+}
+
+struct DrainSavepoint<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> DrainSavepoint<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, String> {
+        conn.execute_batch("SAVEPOINT traka_drain_hook").map_err(|e| e.to_string())?;
+        Ok(Self { conn, committed: false })
+    }
+    fn commit(mut self) -> Result<(), String> {
+        self.conn.execute_batch("RELEASE SAVEPOINT traka_drain_hook").map_err(|e| e.to_string())?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for DrainSavepoint<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK TO SAVEPOINT traka_drain_hook; RELEASE SAVEPOINT traka_drain_hook;");
+        }
+    }
+}
+
 fn drain_file(conn: &Connection, path: &Path) -> Result<usize, String> {
+    drain_file_with_limits(conn, path, MAX_HOOK_LINE_BYTES, DRAIN_BATCH_SIZE)
+}
+
+fn drain_file_with_limits(conn: &Connection, path: &Path, max_line_bytes: usize, batch_size: usize) -> Result<usize, String> {
     let file = match File::open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         other => other.map_err(|e| format!("open {}: {e}", path.display()))?,
     };
-    let mut entries = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { break };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    drain_open_file(conn, path, BufReader::new(file), max_line_bytes, batch_size)
+}
+
+fn flush_hook_batch<'a>(
+    conn: &'a Connection,
+    sp: &mut Option<DrainSavepoint<'a>>,
+    batch: &mut Vec<QueuedHook>,
+    count: &mut usize,
+) -> Result<(), String> {
+    if batch.is_empty() { return Ok(()); }
+    if sp.is_none() { *sp = Some(DrainSavepoint::begin(conn)?); }
+    for item in batch.iter() {
+        record_hook_event(conn, item.ts_ms, &item.harness, &item.event, item.session_id.as_deref(), item.tool_name.as_deref(), item.is_error)?;
+        for (label, left) in &item.quota {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO quota_samples (ts_ms, provider, window_label, pct_left) VALUES (?1, ?2, ?3, ?4)",
+                params![item.ts_ms, item.harness, label, left],
+            );
+        }
+    }
+    *count += batch.len();
+    batch.clear();
+    Ok(())
+}
+
+fn drain_open_file(
+    conn: &Connection,
+    path: &Path,
+    mut reader: impl BufRead,
+    max_line_bytes: usize,
+    batch_size: usize,
+) -> Result<usize, String> {
+    let batch_cap = batch_size.max(1);
+    let mut batch = Vec::with_capacity(batch_cap.min(DRAIN_BATCH_SIZE));
+    let mut line_buf = Vec::new();
+    let mut sp: Option<DrainSavepoint<'_>> = None;
+    let (mut count, mut corrupt_lines) = (0usize, 0usize);
+
+    loop {
+        match read_bounded_hook_line(&mut reader, &mut line_buf, max_line_bytes)
+            .map_err(|e| format!("read {}: {e}", path.display()))?
+        {
+            BoundedHookLine::Eof => break,
+            BoundedHookLine::Oversized => { corrupt_lines += 1; continue; }
+            BoundedHookLine::Line => {}
+        }
+        let trimmed = line_buf.trim_ascii();
+        if trimmed.is_empty() { continue; }
+        let Some(item) = std::str::from_utf8(trimmed).ok().and_then(|s| serde_json::from_str::<QueuedHook>(s).ok()) else {
+            corrupt_lines += 1;
             continue;
-        }
-        if let Ok(item) = serde_json::from_str::<QueuedHook>(trimmed) {
-            entries.push(item);
+        };
+        batch.push(item);
+        if batch.len() >= batch_cap {
+            flush_hook_batch(conn, &mut sp, &mut batch, &mut count)?;
         }
     }
-    let count = entries.len();
-    if count > 0 {
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        for item in &entries {
-            record_hook_event(
-                &tx,
-                item.ts_ms,
-                &item.harness,
-                &item.event,
-                item.session_id.as_deref(),
-                item.tool_name.as_deref(),
-                item.is_error,
-            )?;
-            for (label, left) in &item.quota {
-                let _ = tx.execute(
-                    "INSERT OR IGNORE INTO quota_samples (ts_ms, provider, window_label, pct_left)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![item.ts_ms, item.harness, label, left],
-                );
-            }
-        }
-        tx.commit().map_err(|e| e.to_string())?;
+    flush_hook_batch(conn, &mut sp, &mut batch, &mut count)?;
+    if let Some(active_sp) = sp {
+        active_sp.commit()?;
     }
-    let _ = fs::remove_file(path);
+    if corrupt_lines > 0 {
+        eprintln!("traka: skipped {corrupt_lines} corrupt or oversized hook line(s) in {}", path.display());
+    }
+    fs::remove_file(path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(format!("remove {}: {e}", path.display())) })?;
     Ok(count)
 }
 
@@ -518,6 +624,104 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(false_timings, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drain_file_ingests_all_valid_lines_across_invalid_utf8_and_malformed_json() {
+        let dir = std::env::temp_dir().join(format!("traka-hook-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conn = open_db(&dir.join("trace.db")).unwrap();
+        let path = dir.join("hook-queue.draining.ndjson");
+
+        let payload: Vec<u8> = [
+            br#"{"ts_ms":1000,"harness":"claude","event":"permission-request","session_id":"s1","tool_name":"Bash"}"#.as_slice(),
+            b"\n{\"ts_ms\":1500,\"harness\":\"\xff\xfe\",\"event\":\"pre-tool-use\"}\n\x80\xff\xfe\xfd\n",
+            br#"{"ts_ms":2200,"harness":"claude","event":"pre-tool-use","session_id":"s1","tool_name":"Bash","quota":[["5h",82.5]]}"#,
+            b"\n{\"ts_ms\":\"not-a-number\",\"harness\":\"claude\",\"event\":\"stop\"}\n{\"ts_ms\":2500,\"broken\"\n   \r\n",
+            br#"{"ts_ms":3000,"harness":"claude","event":"post-tool-use","session_id":"s1","tool_name":"Bash","is_error":true}"#,
+            b"\n",
+            br#"{"ts_ms":4000,"harness":"codex","event":"pre-tool-use","session_id":"s2","tool_name":"shell"}"#,
+            b"\n",
+            br#"{"ts_ms":4600,"harness":"codex","event":"post-tool-use","session_id":"s2","tool_name":"shell"}"#,
+        ].concat();
+
+        fs::write(&path, &payload).unwrap();
+        assert_eq!(drain_file_with_limits(&conn, &path, MAX_HOOK_LINE_BYTES, 2).unwrap(), 5);
+        assert!(!path.exists());
+
+        type HookRow = (i64, String, String, Option<i64>, Option<i64>, i64);
+        let rows: Vec<HookRow> = conn.prepare("SELECT ts_ms, harness, event, wait_ms, duration_ms, is_error FROM live_events ORDER BY id ASC")
+            .unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(rows, vec![
+            (1000, "claude".into(), "permission-request".into(), None, None, 0),
+            (2200, "claude".into(), "pre-tool-use".into(), Some(1200), None, 0),
+            (3000, "claude".into(), "post-tool-use".into(), None, Some(800), 1),
+            (4000, "codex".into(), "pre-tool-use".into(), None, None, 0),
+            (4600, "codex".into(), "post-tool-use".into(), None, Some(600), 0),
+        ]);
+        let pct_left: f64 = conn.query_row("SELECT pct_left FROM quota_samples WHERE provider='claude' AND window_label='5h'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pct_left, 82.5);
+        drop(conn);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn drain_file_skips_oversized_lines_and_preserves_file_on_io_error() {
+        struct FlakyReader<'a> { data: &'a [u8], pos: usize, fail_at: Option<usize>, eintr: bool }
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if !self.eintr && self.pos > 0 { self.eintr = true; return Err(io::Error::new(ErrorKind::Interrupted, "EINTR")); }
+                if self.fail_at.is_some_and(|at| self.pos >= at) { return Err(io::Error::other("disk read error")); }
+                let rem = self.data.len().saturating_sub(self.pos);
+                if rem == 0 { return Ok(0); }
+                let n = out.len().min(7).min(self.fail_at.unwrap_or(self.data.len()) - self.pos).min(rem);
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("traka-hook-oversize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conn = open_db(&dir.join("trace.db")).unwrap();
+        let path = dir.join("hook-queue.draining.ndjson");
+
+        let valid1 = br#"{"ts_ms":100,"harness":"claude","event":"pre-tool-use","session_id":"s1","tool_name":"Read"}"#;
+        let file_bytes: Vec<u8> = [
+            valid1.as_slice(), b"\n{\"ts_ms\":150,\"junk\":\"", &vec![0xffu8; 2048], b"\"}\n",
+            br#"{"ts_ms":250,"harness":"claude","event":"post-tool-use","session_id":"s1","tool_name":"Read"}"#, b"\n",
+            br#"{"ts_ms":400,"harness":"agy","event":"pre-tool-use","session_id":"s9","tool_name":"Bash"}"#, b"\n",
+        ].concat();
+        fs::write(&path, &file_bytes).unwrap();
+
+        let err_rdr = BufReader::with_capacity(11, FlakyReader { data: &file_bytes, pos: 0, fail_at: Some(valid1.len() + 65), eintr: false });
+        assert!(drain_open_file(&conn, &path, err_rdr, 200, 1).is_err());
+        assert!(path.is_file());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM live_events", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_live_event BEFORE INSERT ON live_events WHEN NEW.ts_ms = 250 \
+             BEGIN SELECT RAISE(ABORT, 'simulated db error'); END;",
+        ).unwrap();
+        assert!(drain_file_with_limits(&conn, &path, 200, 1).is_err());
+        assert!(path.is_file());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM live_events", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        conn.execute_batch("DROP TRIGGER fail_second_live_event").unwrap();
+
+        let ok_rdr = BufReader::with_capacity(9, FlakyReader { data: &file_bytes, pos: 0, fail_at: None, eintr: false });
+        let outer_tx = conn.unchecked_transaction().unwrap();
+        assert_eq!(drain_open_file(&outer_tx, &path, ok_rdr, 200, 2).unwrap(), 3);
+        outer_tx.commit().unwrap();
+        assert!(!path.exists());
+
+        let events: Vec<(i64, Option<i64>)> = conn.prepare("SELECT ts_ms, duration_ms FROM live_events ORDER BY ts_ms ASC")
+            .unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(events, vec![(100, None), (250, Some(150)), (400, None)]);
+        drop(conn);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
