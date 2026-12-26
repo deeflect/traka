@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,9 +80,67 @@ pub fn diff_prefix(prev: &[String], cur: &[String]) -> (usize, Option<usize>) {
 }
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_CONCURRENT_CONNS: usize = 16;
+const INITIAL_BODY_CAP: usize = 8 * 1024;
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
 type SessionHistory = Arc<Mutex<HashMap<String, (usize, Vec<String>)>>>;
+
+struct ConnSlot(Arc<AtomicUsize>);
+
+impl ConnSlot {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = active.load(Ordering::Acquire);
+        while cur < max {
+            match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(active))),
+                Err(actual) => cur = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn write_http_status(stream: &TcpStream, code: u16, reason: &str, extra_headers: &str) {
+    let msg = format!(
+        "HTTP/1.1 {code} {reason}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let mut w = stream;
+    let _ = w.write_all(msg.as_bytes());
+    let _ = w.flush();
+}
+
+fn dispatch_client(
+    stream: TcpStream,
+    active: &Arc<AtomicUsize>,
+    max_conns: usize,
+    upstream: &str,
+    agent: &Arc<ureq::Agent>,
+    state: &SessionHistory,
+    conn: &Arc<Mutex<Connection>>,
+) {
+    let Some(slot) = ConnSlot::try_acquire(active, max_conns) else {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        write_http_status(&stream, 503, "Service Unavailable", "");
+        return;
+    };
+    let conn = Arc::clone(conn);
+    let state = Arc::clone(state);
+    let agent = Arc::clone(agent);
+    let upstream = upstream.to_owned();
+    std::thread::spawn(move || {
+        let _slot = slot;
+        let _ = handle_client(stream, &upstream, &agent, &state, &conn);
+    });
+}
 
 pub fn run_proxy(db_path: &Path, port: u16, upstream: &str) -> Result<(), String> {
     let conn = Arc::new(Mutex::new(open_db(db_path)?));
@@ -98,16 +157,81 @@ pub fn run_proxy(db_path: &Path, port: u16, upstream: &str) -> Result<(), String
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
     eprintln!("traka proxy listening on http://{addr} -> {upstream}");
 
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
-        let conn = Arc::clone(&conn);
-        let state = Arc::clone(&state);
-        let agent = Arc::clone(&agent);
-        let upstream = upstream.clone();
-        std::thread::spawn(move || {
-            let _ = handle_client(stream, &upstream, &agent, &state, &conn);
-        });
+        dispatch_client(
+            stream,
+            &active,
+            MAX_CONCURRENT_CONNS,
+            &upstream,
+            &agent,
+            &state,
+            &conn,
+        );
     }
     Ok(())
+}
+
+enum LineErr {
+    Io(String),
+    Eof,
+    TooLong,
+    Malformed,
+}
+
+fn read_line_capped(reader: &mut impl BufRead, max_bytes: usize) -> Result<String, LineErr> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf().map_err(|e| LineErr::Io(e.to_string()))?;
+        if avail.is_empty() {
+            return if buf.is_empty() { Err(LineErr::Eof) } else { Err(LineErr::Malformed) };
+        }
+        if let Some(pos) = memchr::memchr(b'\n', avail) {
+            if buf.len() + pos + 1 > max_bytes {
+                reader.consume(pos + 1);
+                return Err(LineErr::TooLong);
+            }
+            buf.extend_from_slice(&avail[..=pos]);
+            reader.consume(pos + 1);
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let s = String::from_utf8(buf).map_err(|_| LineErr::Malformed)?;
+            if s.bytes().any(|b| b == b'\r' || b == 0) {
+                return Err(LineErr::Malformed);
+            }
+            return Ok(s);
+        }
+        if buf.len() + avail.len() > max_bytes {
+            return Err(LineErr::TooLong);
+        }
+        let n = avail.len();
+        buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn is_supported_method(method: &str) -> bool {
+    matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS")
+}
+
+fn is_valid_origin_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && !path.chars().any(|c| c.is_whitespace() || c.is_control())
+        && path.parse::<ureq::http::uri::PathAndQuery>().is_ok()
 }
 
 fn handle_client(
@@ -120,43 +244,141 @@ fn handle_client(
     stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT)).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT)).map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut req_line = String::new();
-    reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("POST");
-    let path = parts.next().unwrap_or("/");
+    let req_line = match read_line_capped(&mut reader, MAX_LINE_BYTES) {
+        Ok(line) => line,
+        Err(LineErr::Io(e)) => return Err(e),
+        Err(LineErr::Eof) => return Err("empty request".into()),
+        Err(LineErr::TooLong | LineErr::Malformed) => {
+            write_http_status(&stream, 400, "Bad Request", "");
+            return Err("malformed or oversized request line".into());
+        }
+    };
+    let mut parts = req_line.split(' ');
+    let (Some(method), Some(path), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        write_http_status(&stream, 400, "Bad Request", "");
+        return Err("invalid HTTP request line".into());
+    };
+    if method.is_empty()
+        || !method.bytes().all(is_http_tchar)
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+    {
+        write_http_status(&stream, 400, "Bad Request", "");
+        return Err("invalid HTTP method token or version".into());
+    }
+    if !is_supported_method(method) {
+        write_http_status(
+            &stream,
+            405,
+            "Method Not Allowed",
+            "Allow: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS\r\n",
+        );
+        return Err(format!("unsupported HTTP method: {method}"));
+    }
+    if !is_valid_origin_path(path) {
+        write_http_status(&stream, 400, "Bad Request", "");
+        return Err("invalid origin-form request path".into());
+    }
 
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
     let mut chunked = false;
+    let mut saw_te = false;
+    let mut header_count = 0usize;
     loop {
-        let mut h = String::new();
-        reader.read_line(&mut h).map_err(|e| e.to_string())?;
-        if h == "\r\n" || h == "\n" || h.is_empty() {
+        let h = match read_line_capped(&mut reader, MAX_LINE_BYTES) {
+            Ok(line) => line,
+            Err(LineErr::TooLong) => {
+                write_http_status(&stream, 431, "Request Header Fields Too Large", "");
+                return Err("header line too large".into());
+            }
+            Err(LineErr::Io(e)) => return Err(e),
+            Err(LineErr::Eof | LineErr::Malformed) => {
+                write_http_status(&stream, 400, "Bad Request", "");
+                return Err("malformed request headers".into());
+            }
+        };
+        if h.is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_len = val.parse::<usize>().unwrap_or(0);
-            } else if key.eq_ignore_ascii_case("transfer-encoding") {
-                // Decoded below; ureq re-frames the body with its own Content-Length.
-                chunked = val.to_ascii_lowercase().contains("chunked");
-            } else if !matches!(key.to_ascii_lowercase().as_str(), "host" | "connection" | "accept-encoding") {
-                headers.push((key, val));
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            write_http_status(&stream, 431, "Request Header Fields Too Large", "");
+            return Err("too many request headers".into());
+        }
+        let Some((k, v)) = h.split_once(':') else {
+            write_http_status(&stream, 400, "Bad Request", "");
+            return Err("malformed header field".into());
+        };
+        if k.is_empty() || !k.bytes().all(is_http_tchar) {
+            write_http_status(&stream, 400, "Bad Request", "");
+            return Err("invalid header name".into());
+        }
+        let val = v.trim_matches([' ', '\t']);
+        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            write_http_status(&stream, 400, "Bad Request", "");
+            return Err("invalid header value".into());
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            if content_len.is_some()
+                || saw_te
+                || val.is_empty()
+                || !val.bytes().all(|b| b.is_ascii_digit())
+            {
+                write_http_status(&stream, 400, "Bad Request", "");
+                return Err("invalid or duplicate content-length".into());
             }
+            let Ok(parsed_len) = val.parse::<usize>() else {
+                write_http_status(&stream, 400, "Bad Request", "");
+                return Err("content-length overflow".into());
+            };
+            content_len = Some(parsed_len);
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            // Decoded below; ureq re-frames the body with its own Content-Length.
+            if saw_te || content_len.is_some() || !val.eq_ignore_ascii_case("chunked") {
+                write_http_status(&stream, 400, "Bad Request", "");
+                return Err("invalid or unsupported transfer-encoding".into());
+            }
+            saw_te = true;
+            chunked = true;
+        } else if !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "host" | "connection" | "accept-encoding"
+        ) {
+            headers.push((k.to_string(), val.to_string()));
         }
     }
-    if content_len > MAX_BODY {
-        let _ = (&stream).write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        return Err("request body too large".into());
-    }
+
     let body = if chunked {
-        crate::otel::decode_chunked(&mut reader, MAX_BODY)?
+        match crate::otel::decode_chunked(&mut reader, MAX_BODY) {
+            Ok(b) => b,
+            Err(e) => {
+                if e.contains("exceeds") {
+                    write_http_status(&stream, 413, "Payload Too Large", "");
+                } else {
+                    write_http_status(&stream, 400, "Bad Request", "");
+                }
+                return Err(e);
+            }
+        }
     } else {
-        let mut body = vec![0u8; content_len];
-        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+        let len = content_len.unwrap_or(0);
+        if len > MAX_BODY {
+            write_http_status(&stream, 413, "Payload Too Large", "");
+            return Err("request body too large".into());
+        }
+        let mut body = Vec::with_capacity(len.min(INITIAL_BODY_CAP));
+        if len > 0 {
+            let read_n = (&mut reader)
+                .take(len as u64)
+                .read_to_end(&mut body)
+                .map_err(|e| e.to_string())?;
+            if read_n != len {
+                write_http_status(&stream, 400, "Bad Request", "");
+                return Err("truncated request body".into());
+            }
+        }
         body
     };
 
@@ -172,25 +394,31 @@ fn handle_client(
 
     let started = Instant::now();
     let target_url = format!("{upstream}{path}");
-    let resp = if method == "GET" {
-        let mut req = agent.get(&target_url);
-        for (k, v) in &headers {
-            req = req.header(k, v);
-        }
-        req.call()
-    } else {
-        let mut req = agent.post(&target_url);
-        for (k, v) in &headers {
-            req = req.header(k, v);
-        }
-        req.send(&body[..])
+    let mut req_builder = ureq::http::Request::builder().method(method).uri(&target_url);
+    for (k, v) in &headers {
+        req_builder = req_builder.header(k.as_str(), v.as_str());
     }
-    .map_err(|e| e.to_string())?;
+    let resp = if body.is_empty() && matches!(method, "GET" | "HEAD" | "DELETE" | "OPTIONS") {
+        let req = req_builder.body(()).map_err(|e| e.to_string())?;
+        agent.run(req)
+    } else {
+        let req = req_builder.body(&body[..]).map_err(|e| e.to_string())?;
+        agent.run(req)
+    };
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            write_http_status(&stream, 502, "Bad Gateway", "");
+            return Err(e.to_string());
+        }
+    };
     let ttft_ms = started.elapsed().as_millis() as i64;
-    let status = i64::from(resp.status().as_u16());
+    let status_code = resp.status();
+    let status = i64::from(status_code.as_u16());
+    let reason = status_code.canonical_reason().unwrap_or("");
 
     let mut rl_map = serde_json::Map::new();
-    let mut out_headers = format!("HTTP/1.1 {status} OK\r\nConnection: close\r\n");
+    let mut out_headers = format!("HTTP/1.1 {} {reason}\r\nConnection: close\r\n", status_code.as_u16());
     for (name, value) in resp.headers() {
         let k = name.as_str();
         let Ok(v) = value.to_str() else { continue };
@@ -198,22 +426,25 @@ fn handle_client(
         if lower.contains("ratelimit") || lower == "retry-after" {
             rl_map.insert(lower.clone(), json!(v));
         }
-        if !matches!(lower.as_str(), "transfer-encoding" | "connection" | "content-encoding") {
+        if !matches!(
+            lower.as_str(),
+            "transfer-encoding" | "connection" | "content-encoding" | "content-length"
+        ) {
             out_headers.push_str(&format!("{k}: {v}\r\n"));
         }
     }
-    out_headers.push_str("\r\n");
+    let resp_body = resp
+        .into_body()
+        .into_with_config()
+        .limit(MAX_BODY as u64)
+        .read_to_vec()
+        .map_err(|e| e.to_string())?;
+    out_headers.push_str(&format!("Content-Length: {}\r\n\r\n", resp_body.len()));
 
     let mut out_stream = reader.into_inner();
     out_stream.write_all(out_headers.as_bytes()).map_err(|e| e.to_string())?;
-    let mut resp_reader = resp.into_body().into_reader();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = resp_reader.read(&mut chunk).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        out_stream.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
+    if method != "HEAD" && !resp_body.is_empty() {
+        out_stream.write_all(&resp_body).map_err(|e| e.to_string())?;
     }
     let total_ms = started.elapsed().as_millis() as i64;
 
@@ -306,7 +537,11 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.write_all(raw_request).unwrap();
         let (server, _) = listener.accept().unwrap();
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .http_status_as_error(false)
+            .build()
+            .into();
         let state: SessionHistory = Arc::new(Mutex::new(HashMap::new()));
         let conn = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
         handle_client(server, &upstream_url, &agent, &state, &conn)?;
@@ -332,5 +567,219 @@ mod tests {
             let _ = tx.send(handle_client(server, "http://127.0.0.1:9", &agent, &state, &conn).is_err());
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
+
+    fn send_raw_to_proxy(raw_request: &[u8], upstream_url: &str, close_after_write: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client.write_all(raw_request).unwrap();
+        if close_after_write {
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        }
+        let (server, _) = listener.accept().unwrap();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let state: SessionHistory = Arc::new(Mutex::new(HashMap::new()));
+        let conn = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        let _ = handle_client(server, upstream_url, &agent, &state, &conn);
+        let mut resp = Vec::new();
+        let _ = client.read_to_end(&mut resp);
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[test]
+    fn rejects_ssrf_and_invalid_origin_paths_with_400() {
+        let sentinel = TcpListener::bind("127.0.0.1:0").unwrap();
+        sentinel.set_nonblocking(true).unwrap();
+        let upstream_url = format!("http://{}", sentinel.local_addr().unwrap());
+
+        for bad in [
+            "GET @evil.com/x HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\n\r\n",
+            "POST //evil.com/v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+            "GET http://evil.com/v1/messages HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /v1/\tbad HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /v1/\\evil HTTP/1.1\r\nHost: x\r\n\r\n",
+            "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /v1/a b HTTP/1.1\r\nHost: x\r\n\r\n",
+        ] {
+            let resp = send_raw_to_proxy(bad.as_bytes(), &upstream_url, false);
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "expected 400 for {bad:?}, got {resp:?}"
+            );
+            assert!(sentinel.accept().is_err(), "upstream must never be contacted on invalid path");
+        }
+        assert!(is_valid_origin_path("/v1/messages?beta=true"));
+        assert!(!is_valid_origin_path("@evil.com/x"));
+        assert!(!is_valid_origin_path("//evil.com/x"));
+    }
+
+    #[test]
+    fn rejects_unsupported_methods_with_405_and_forwards_supported_methods() {
+        for unsupported in [
+            b"TRACE /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n".as_slice(),
+            b"CONNECT evil.com:443 HTTP/1.1\r\nHost: x\r\n\r\n".as_slice(),
+            b"PROPFIND /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n".as_slice(),
+        ] {
+            let resp = send_raw_to_proxy(unsupported, "http://127.0.0.1:9", false);
+            assert!(resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "got {resp:?}");
+        }
+
+        for (method, req_body, status_line, upstream_raw_resp, expected_status_prefix, expected_body) in [
+            (
+                "PUT",
+                "{\"x\":1}",
+                "HTTP/1.1 201 Created",
+                "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nX-RateLimit-Remaining: 9\r\n\r\n7\r\ncreated\r\n0\r\n\r\n",
+                "HTTP/1.1 201 Created\r\n",
+                "created",
+            ),
+            (
+                "PATCH",
+                "{\"y\":2}",
+                "HTTP/1.1 429 Too Many Requests",
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 9\r\n\r\nthrottled",
+                "HTTP/1.1 429 Too Many Requests\r\n",
+                "throttled",
+            ),
+            (
+                "DELETE",
+                "",
+                "HTTP/1.1 404 Not Found",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\ngone",
+                "HTTP/1.1 404 Not Found\r\n",
+                "gone",
+            ),
+            (
+                "OPTIONS",
+                "",
+                "HTTP/1.1 204 No Content",
+                "HTTP/1.1 204 No Content\r\nAllow: GET, POST\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 204 No Content\r\n",
+                "",
+            ),
+            (
+                "HEAD",
+                "",
+                "HTTP/1.1 200 OK",
+                "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n",
+                "HTTP/1.1 200 OK\r\n",
+                "",
+            ),
+        ] {
+            let _ = status_line;
+            let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+            let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
+            let raw_resp = upstream_raw_resp.as_bytes().to_vec();
+            let seen_method = std::thread::spawn(move || {
+                let (mut s, _) = upstream.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                }
+                s.write_all(&raw_resp).unwrap();
+                first
+            });
+
+            let raw_req = if req_body.is_empty() {
+                format!("{method} /v1/resource?k=1 HTTP/1.1\r\nHost: x\r\n\r\n")
+            } else {
+                format!(
+                    "{method} /v1/resource?k=1 HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{req_body}",
+                    req_body.len()
+                )
+            };
+            let proxy_resp = send_raw_to_proxy(raw_req.as_bytes(), &upstream_url, false);
+            let upstream_first = seen_method.join().unwrap();
+            assert!(
+                upstream_first.starts_with(&format!("{method} /v1/resource?k=1 ")),
+                "upstream saw {upstream_first:?}"
+            );
+            assert!(
+                proxy_resp.starts_with(expected_status_prefix),
+                "expected {expected_status_prefix:?}, got {proxy_resp:?}"
+            );
+            let (hdrs, body_out) = proxy_resp.split_once("\r\n\r\n").unwrap();
+            let hdr_lower = hdrs.to_ascii_lowercase();
+            assert!(!hdr_lower.contains("transfer-encoding:"));
+            assert!(!hdr_lower.contains("content-encoding:"));
+            assert!(
+                hdr_lower.contains(&format!("content-length: {}", expected_body.len())),
+                "headers missing accurate Content-Length: {hdrs:?}"
+            );
+            assert_eq!(body_out, expected_body);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_duplicate_or_oversized_headers_and_content_length() {
+        let long_path = format!("GET /{} HTTP/1.1\r\nHost: x\r\n\r\n", "a".repeat(MAX_LINE_BYTES));
+        assert!(send_raw_to_proxy(long_path.as_bytes(), "http://127.0.0.1:9", false).starts_with("HTTP/1.1 400 "));
+
+        let long_hdr = format!("GET /v1/x HTTP/1.1\r\nX-Big: {}\r\n\r\n", "b".repeat(MAX_LINE_BYTES));
+        assert!(send_raw_to_proxy(long_hdr.as_bytes(), "http://127.0.0.1:9", false).starts_with("HTTP/1.1 431 "));
+
+        let mut many_hdrs = String::from("GET /v1/x HTTP/1.1\r\n");
+        for i in 0..=MAX_HEADERS {
+            many_hdrs.push_str(&format!("X-H{i}: {i}\r\n"));
+        }
+        many_hdrs.push_str("\r\n");
+        assert!(send_raw_to_proxy(many_hdrs.as_bytes(), "http://127.0.0.1:9", false).starts_with("HTTP/1.1 431 "));
+
+        for bad_cl in [
+            "POST /v1/x HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+            "POST /v1/x HTTP/1.1\r\nContent-Length: -5\r\n\r\n",
+            "POST /v1/x HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello",
+            "POST /v1/x HTTP/1.1\r\nContent-Length: \r\n\r\n",
+            "POST /v1/x HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi",
+            "POST /v1/x HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let resp = send_raw_to_proxy(bad_cl.as_bytes(), "http://127.0.0.1:9", false);
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "case {bad_cl:?} got {resp:?}");
+        }
+
+        let too_big = format!("POST /v1/x HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1);
+        assert!(send_raw_to_proxy(too_big.as_bytes(), "http://127.0.0.1:9", false).starts_with("HTTP/1.1 413 "));
+
+        // Claiming 16 MiB Content-Length then closing after 3 bytes must not pre-allocate 16 MiB or forward partial data.
+        let truncated = format!("POST /v1/x HTTP/1.1\r\nContent-Length: {}\r\n\r\nabc", 16 * 1024 * 1024);
+        assert!(send_raw_to_proxy(truncated.as_bytes(), "http://127.0.0.1:9", true).starts_with("HTTP/1.1 400 "));
+    }
+
+    #[test]
+    fn rejects_excess_concurrent_connections_with_503() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNS {
+            guards.push(ConnSlot::try_acquire(&active, MAX_CONCURRENT_CONNS).expect("slot available"));
+        }
+        assert!(ConnSlot::try_acquire(&active, MAX_CONCURRENT_CONNS).is_none());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut excess_client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        excess_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let agent: Arc<ureq::Agent> = Arc::new(ureq::Agent::config_builder().build().into());
+        let state: SessionHistory = Arc::new(Mutex::new(HashMap::new()));
+        let conn = Arc::new(Mutex::new(Connection::open_in_memory().unwrap()));
+        dispatch_client(server, &active, MAX_CONCURRENT_CONNS, "http://127.0.0.1:9", &agent, &state, &conn);
+
+        let mut buf = Vec::new();
+        excess_client.read_to_end(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "got {text:?}");
+
+        drop(guards);
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 }

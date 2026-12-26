@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -288,6 +288,59 @@ fn compress_one(c: &Candidate, idx: usize) -> Result<Option<u64>, String> {
     res
 }
 
+fn archive_files_tar_zstd(
+    tar: &Path,
+    zstd: &Path,
+    ready: &[PathBuf],
+    list_file: &Path,
+    tar_zst: &Path,
+) -> Result<(), String> {
+    let mut list_body = Vec::new();
+    for p in ready {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            list_body.extend_from_slice(p.as_os_str().as_bytes());
+        }
+        #[cfg(not(unix))]
+        {
+            list_body.extend_from_slice(p.to_string_lossy().as_bytes());
+        }
+        list_body.push(0);
+    }
+    fs::write(list_file, list_body).map_err(|e| e.to_string())?;
+
+    let run_res = (|| -> Result<(), String> {
+        let mut tar_child = Command::new(tar)
+            .args(["-cf", "-", "--null", "-T"])
+            .arg(list_file)
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let Some(tar_stdout) = tar_child.stdout.take() else {
+            let _ = tar_child.kill();
+            let _ = tar_child.wait();
+            return Err("failed to capture tar stdout".into());
+        };
+        let zstd_status = Command::new(zstd)
+            .args(["-19", "-T0", "-f", "-o"])
+            .arg(tar_zst)
+            .stdin(Stdio::from(tar_stdout))
+            .status();
+        let tar_status = tar_child.wait().map_err(|e| e.to_string())?;
+        let zstd_status = zstd_status.map_err(|e| e.to_string())?;
+        if !tar_status.success() || !zstd_status.success() {
+            return Err("tar/zstd archive failed".into());
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(list_file);
+    if run_res.is_err() {
+        let _ = fs::remove_file(tar_zst);
+    }
+    run_res
+}
+
 fn cold_archive(home: &Path, db_path: &Path, days: u32, archive_dir: &Path, apply: bool) -> Result<(), String> {
     let conn = db::open_db(db_path)?;
     let indexed = db::load_file_watermarks(&conn)?;
@@ -297,10 +350,10 @@ fn cold_archive(home: &Path, db_path: &Path, days: u32, archive_dir: &Path, appl
     walk_subagents(&sub_root, cutoff_ms, &mut sub_files);
     let ready: Vec<PathBuf> = sub_files
         .into_iter()
-        .filter(|p| indexed.contains_key(p.to_string_lossy().as_ref()))
+        .filter(|p| p.to_str().is_some_and(|s| indexed.contains_key(s)))
         .collect();
     if !apply {
-        let bytes: u64 = ready.iter().filter_map(|p| fs::metadata(p).ok().map(|m| m.len())).sum();
+        let bytes: u64 = ready.iter().filter_map(|p| fs::symlink_metadata(p).ok().map(|m| m.len())).sum();
         println!(
             "Cold archive dry-run (--cold-archive-days {days}): {} indexed Claude subagent JSONLs ({}) ready for zstd archive -> {}",
             ready.len(),
@@ -315,22 +368,9 @@ fn cold_archive(home: &Path, db_path: &Path, days: u32, archive_dir: &Path, appl
     fs::create_dir_all(archive_dir).map_err(|e| e.to_string())?;
     let list_file = archive_dir.join(format!("claude-subagents-{days}d.files"));
     let tar_zst = archive_dir.join(format!("claude-subagents-{days}d-{}.tar.zst", jiff::Timestamp::now().as_second()));
-    let list_body: String = ready.iter().map(|p| format!("{}\n", p.display())).collect();
-    fs::write(&list_file, list_body).map_err(|e| e.to_string())?;
     let zstd = db::resolve_zstd();
     let tar = db::resolve_bin("tar", &["/usr/bin/tar", "/bin/tar"]);
-    let compress_prog = format!("--use-compress-program={} -19 -T0", zstd.display());
-    let status = Command::new(tar)
-        .args([compress_prog.as_str(), "-cf"])
-        .arg(&tar_zst)
-        .arg("-T")
-        .arg(&list_file)
-        .status()
-        .map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(&list_file);
-    if !status.success() {
-        return Err("tar/zstd archive failed".into());
-    }
+    archive_files_tar_zstd(&tar, &zstd, &ready, &list_file, &tar_zst)?;
     let test = Command::new(&zstd).args(["-t"]).arg(&tar_zst).status().map_err(|e| e.to_string())?;
     if !test.success() {
         return Err("zstd integrity test failed; originals kept".into());
@@ -346,17 +386,31 @@ fn cold_archive(home: &Path, db_path: &Path, days: u32, archive_dir: &Path, appl
 }
 
 fn walk_subagents(dir: &Path, cutoff_ms: i64, out: &mut Vec<PathBuf>) {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else { return };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             walk_subagents(&p, cutoff_ms, out);
-        } else if p.extension().is_some_and(|e| e == "jsonl") && p.components().any(|c| c.as_os_str() == "subagents") {
-            if let Ok(m) = fs::metadata(&p) {
-                if let Some(ms) = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_millis()).ok()) {
-                    if ms < cutoff_ms {
-                        out.push(p);
-                    }
+        } else if meta.is_file()
+            && p.extension().is_some_and(|e| e == "jsonl")
+            && p.components().any(|c| c.as_os_str() == "subagents")
+        {
+            if let Some(ms) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_millis()).ok())
+            {
+                if ms < cutoff_ms {
+                    out.push(p);
                 }
             }
         }
@@ -434,5 +488,107 @@ mod tests {
         assert!(new_blocks < before.blocks());
         assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn walk_subagents_skips_symlink_loops_and_out_of_tree_symlinks() {
+        let root = std::env::temp_dir().join(format!("traka-walk-sub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sub_dir = root.join("home/.claude/projects/p1/subagents");
+        let outside_dir = root.join("outside/subagents");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let real_file = sub_dir.join("real.jsonl");
+        let outside_file = outside_dir.join("secret.jsonl");
+        for f in [&real_file, &outside_file] {
+            fs::write(f, b"{\"ok\":true}\n").unwrap();
+            fs::OpenOptions::new().write(true).open(f).unwrap().set_modified(old).unwrap();
+        }
+
+        // Symlink cycle (`loop -> ..`) + out-of-tree dir symlink + out-of-tree file symlink.
+        std::os::unix::fs::symlink(&sub_dir, sub_dir.join("cycle")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sub_dir.join("ext_dir")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, sub_dir.join("ext_file.jsonl")).unwrap();
+
+        let mut found = Vec::new();
+        walk_subagents(&root.join("home/.claude/projects"), 1_700_000_010_000, &mut found);
+        assert_eq!(found, vec![real_file]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cold_archive_handles_newlines_in_paths_and_spaces_in_zstd_without_shell() {
+        let root = std::env::temp_dir().join(format!("traka-cold-arch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let sub_dir = home.join(".claude/projects/proj/subagents");
+        let outside_dir = root.join("outside");
+        let archive_dir = root.join("archive");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::create_dir_all(&archive_dir).unwrap();
+
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let normal = sub_dir.join("agent-1.jsonl");
+        let newline_path = sub_dir.join("agent\ninjected.jsonl");
+        let outside_target = outside_dir.join("keep.jsonl");
+        for f in [&normal, &newline_path, &outside_target] {
+            fs::write(f, b"{\"turn\":1}\n").unwrap();
+            fs::OpenOptions::new().write(true).open(f).unwrap().set_modified(old).unwrap();
+        }
+        let symlink_in_sub = sub_dir.join("linked.jsonl");
+        std::os::unix::fs::symlink(&outside_target, &symlink_in_sub).unwrap();
+
+        // Verify shell-free tar -> zstd pipeline even when zstd binary path has spaces & shell metacharacters.
+        let real_zstd = db::resolve_zstd();
+        let real_tar = db::resolve_bin("tar", &["/usr/bin/tar", "/bin/tar"]);
+        let weird_bin_dir = root.join("bin with spaces & 'quotes'; false");
+        fs::create_dir_all(&weird_bin_dir).unwrap();
+        let weird_zstd = weird_bin_dir.join("my zstd");
+        std::os::unix::fs::symlink(&real_zstd, &weird_zstd).unwrap();
+
+        let direct_list = archive_dir.join("direct.files");
+        let direct_zst = archive_dir.join("direct.tar.zst");
+        archive_files_tar_zstd(
+            &real_tar,
+            &weird_zstd,
+            &[normal.clone(), newline_path.clone()],
+            &direct_list,
+            &direct_zst,
+        )
+        .unwrap();
+        assert!(!direct_list.exists());
+        assert!(Command::new(&weird_zstd).arg("-t").arg(&direct_zst).status().unwrap().success());
+        fs::remove_file(&direct_zst).unwrap();
+
+        // Verify end-to-end cold_archive prunes indexed real subagent files (including newline filename)
+        // while skipping symlinked files and preserving out-of-tree targets.
+        let db_path = root.join("trace.db");
+        let conn = db::open_db(&db_path).unwrap();
+        for (i, p) in [&normal, &newline_path, &symlink_in_sub, &outside_target].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO files (path, harness, session_id, mtime_ms, size_bytes, indexed_at)
+                 VALUES (?1, 'claude', ?2, 1600000000000, 11, 1600000000000)",
+                rusqlite::params![p.to_str().unwrap(), format!("s{i}")],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        cold_archive(&home, &db_path, 14, &archive_dir, true).unwrap();
+        assert!(!normal.exists(), "indexed subagent file should be archived and pruned");
+        assert!(!newline_path.exists(), "newline-named subagent file should be archived and pruned");
+        assert!(outside_target.exists(), "out-of-tree symlink target must never be unlinked");
+        let archives: Vec<_> = fs::read_dir(&archive_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "zst"))
+            .collect();
+        assert_eq!(archives.len(), 1);
+        assert!(Command::new(&real_zstd).arg("-t").arg(&archives[0]).status().unwrap().success());
+        fs::remove_dir_all(&root).unwrap();
     }
 }
