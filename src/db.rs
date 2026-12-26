@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1305,16 +1305,7 @@ pub fn normalize_context_sid(session_id: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ContextWatermark {
-    turns_max_ts: i64,
-    turns_max_rowid: i64,
-    turns_count: i64,
-    otel_max_id: i64,
-    otel_count: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TargetStamp {
+struct FileStamp {
     dev: u64,
     ino: u64,
     mtime: i64,
@@ -1322,17 +1313,45 @@ struct TargetStamp {
     len: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WalStamp {
+    file: FileStamp,
+    header: Option<[u8; 32]>,
+    tail: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShmStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    hdr: [u8; 48],
+    n_backfill: [u8; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContextWatermark {
+    db_file: FileStamp,
+    db_header: Option<[u8; 20]>,
+    wal: Option<WalStamp>,
+    shm: Option<ShmStamp>,
+    conn_addr: usize,
+    data_version: i64,
+    total_changes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DbKey {
-    path: String,
-    ino: Option<u64>,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedContextWatermark {
     db_key: DbKey,
     watermark: ContextWatermark,
-    target_stamp: TargetStamp,
+    target_stamp: FileStamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1348,9 +1367,8 @@ fn context_watermarks() -> &'static Mutex<HashMap<PathBuf, CachedContextWatermar
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn target_file_stamp(path: &Path) -> Option<TargetStamp> {
-    let m = fs::metadata(path).ok()?;
-    m.is_file().then_some(TargetStamp {
+fn file_stamp_from_meta(m: &fs::Metadata) -> Option<FileStamp> {
+    m.is_file().then_some(FileStamp {
         dev: m.dev(),
         ino: m.ino(),
         mtime: m.mtime(),
@@ -1359,53 +1377,139 @@ fn target_file_stamp(path: &Path) -> Option<TargetStamp> {
     })
 }
 
-fn current_db_key(conn: &Connection) -> DbKey {
-    let path = conn.path().unwrap_or("").to_owned();
-    let ino = (!path.is_empty())
-        .then(|| fs::metadata(&path).ok().map(|m| m.ino()))
-        .flatten();
-    DbKey { path, ino }
+fn target_file_stamp(path: &Path) -> Option<FileStamp> {
+    let m = fs::metadata(path).ok()?;
+    file_stamp_from_meta(&m)
 }
 
-fn read_context_watermark(
-    conn: &Connection,
-    has_turns: bool,
-    has_otel: bool,
-) -> Option<ContextWatermark> {
-    let (turns_max_ts, turns_max_rowid, turns_count) = if has_turns {
-        conn.query_row(
-            "SELECT COALESCE(MAX(ts_ms), 0), COALESCE(MAX(rowid), 0), COUNT(*) FROM turns",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-        )
-        .ok()?
-    } else {
-        (0, 0, 0)
-    };
-    let (otel_max_id, otel_count) = if has_otel {
-        conn.query_row(
-            "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM otel_events",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .ok()?
-    } else {
-        (0, 0)
-    };
-    Some(ContextWatermark {
-        turns_max_ts,
-        turns_max_rowid,
-        turns_count,
-        otel_max_id,
-        otel_count,
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut s = db_path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn current_db_key(conn: &Connection) -> Option<DbKey> {
+    let raw = conn.path()?;
+    if raw.is_empty() || raw == ":memory:" {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    let m = fs::metadata(&path).ok()?;
+    m.is_file().then_some(DbKey {
+        path,
+        dev: m.dev(),
+        ino: m.ino(),
     })
+}
+
+fn read_wal_stamp(db_path: &Path) -> Option<Option<WalStamp>> {
+    let wal_path = sidecar_path(db_path, "-wal");
+    let file = match File::open(&wal_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    let meta = file.metadata().ok()?;
+    let stamp = file_stamp_from_meta(&meta)?;
+    let (header, tail) = if stamp.len >= 32 {
+        let mut hdr = [0u8; 32];
+        file.read_exact_at(&mut hdr, 0).ok()?;
+        let mut end = [0u8; 32];
+        file.read_exact_at(&mut end, stamp.len - 32).ok()?;
+        (Some(hdr), Some(end))
+    } else if stamp.len == 0 {
+        (None, None)
+    } else {
+        return None;
+    };
+    Some(Some(WalStamp {
+        file: stamp,
+        header,
+        tail,
+    }))
+}
+
+fn read_shm_stamp(db_path: &Path) -> Option<Option<ShmStamp>> {
+    let shm_path = sidecar_path(db_path, "-shm");
+    let file = match File::open(&shm_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() < 100 {
+        return None;
+    }
+    let mut buf = [0u8; 100];
+    file.read_exact_at(&mut buf, 0).ok()?;
+    // SQLite writes two identical 48-byte WalIndexHdr copies (0..48 and 48..96).
+    // A mismatch means a writer is mid-update; bypass the cache rather than caching a torn state.
+    if buf[..48] != buf[48..96] {
+        return None;
+    }
+    let mut hdr = [0u8; 48];
+    hdr.copy_from_slice(&buf[..48]);
+    let mut n_backfill = [0u8; 4];
+    n_backfill.copy_from_slice(&buf[96..100]);
+    Some(Some(ShmStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        hdr,
+        n_backfill,
+    }))
+}
+
+fn read_db_watermark(conn: &Connection) -> Option<(DbKey, ContextWatermark)> {
+    // Bypass cache inside an active transaction so uncommitted writes or later ROLLBACKs are never cached.
+    if !conn.is_autocommit() {
+        return None;
+    }
+    let db_key = current_db_key(conn)?;
+    // O(1) read check refreshes data_version on cross-connection writes and ensures WAL/SHM state is current.
+    let data_version: i64 = conn
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .ok()?;
+    let total_changes = conn.total_changes();
+
+    let db_handle = File::open(&db_key.path).ok()?;
+    let db_meta = db_handle.metadata().ok()?;
+    let db_file = file_stamp_from_meta(&db_meta)?;
+    if db_file.dev != db_key.dev || db_file.ino != db_key.ino {
+        return None;
+    }
+    let db_header = if db_file.len >= 44 {
+        let mut hdr = [0u8; 20];
+        db_handle.read_exact_at(&mut hdr, 24).ok()?;
+        Some(hdr)
+    } else if db_file.len == 0 {
+        None
+    } else {
+        return None;
+    };
+
+    let wal = read_wal_stamp(&db_key.path)?;
+    let shm = read_shm_stamp(&db_key.path)?;
+
+    Some((
+        db_key,
+        ContextWatermark {
+            db_file,
+            db_header,
+            wal,
+            shm,
+            conn_addr: conn as *const Connection as usize,
+            data_version,
+            total_changes,
+        },
+    ))
 }
 
 fn store_context_watermark(
     target: PathBuf,
     db_key: DbKey,
     watermark: ContextWatermark,
-    target_stamp: TargetStamp,
+    target_stamp: FileStamp,
 ) {
     let mut cache = context_watermarks().lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(
@@ -1449,23 +1553,22 @@ fn publish_context_inner(
     }
 
     let target = dir.join("context.json");
+    let db_watermark = read_db_watermark(conn);
+    if let (Some(stamp), Some((db_key, wm))) = (target_file_stamp(&target), &db_watermark) {
+        let cache = context_watermarks().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.get(&target).is_some_and(|c| {
+            &c.db_key == db_key && &c.watermark == wm && c.target_stamp == stamp
+        }) {
+            return Ok(ContextPublishOutcome::SkippedWatermark);
+        }
+    }
+
     let has_turns: bool = conn
         .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='turns')", [], |r| r.get(0))
         .unwrap_or(false);
     let has_otel: bool = conn
         .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='otel_events')", [], |r| r.get(0))
         .unwrap_or(false);
-
-    let db_key = current_db_key(conn);
-    let watermark = read_context_watermark(conn, has_turns, has_otel);
-    if let (Some(stamp), Some(wm)) = (target_file_stamp(&target), watermark) {
-        let cache = context_watermarks().lock().unwrap_or_else(|e| e.into_inner());
-        if cache.get(&target).is_some_and(|c| {
-            c.db_key == db_key && c.watermark == wm && c.target_stamp == stamp
-        }) {
-            return Ok(ContextPublishOutcome::SkippedWatermark);
-        }
-    }
 
     let mut by_sid: HashMap<String, (u64, i64)> = HashMap::new();
     if has_turns {
@@ -1589,13 +1692,20 @@ fn publish_context_inner(
     let mut bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
 
-    if let Ok(existing) = fs::read(&target) {
-        if let Ok(prev) = serde_json::from_slice::<Value>(&existing) {
-            if prev.get("sessions") == payload.get("sessions") {
-                if let (Some(stamp), Some(wm)) = (target_file_stamp(&target), watermark) {
-                    store_context_watermark(target, db_key, wm, stamp);
+    if let Ok(mut existing_file) = File::open(&target) {
+        let existing_stamp = existing_file
+            .metadata()
+            .ok()
+            .and_then(|m| file_stamp_from_meta(&m));
+        let mut existing = Vec::new();
+        if existing_file.read_to_end(&mut existing).is_ok() {
+            if let Ok(prev) = serde_json::from_slice::<Value>(&existing) {
+                if prev.get("sessions") == payload.get("sessions") {
+                    if let (Some(stamp), Some((db_key, wm))) = (existing_stamp, db_watermark) {
+                        store_context_watermark(target, db_key, wm, stamp);
+                    }
+                    return Ok(ContextPublishOutcome::SkippedUnchanged);
                 }
-                return Ok(ContextPublishOutcome::SkippedUnchanged);
             }
         }
     }
@@ -1611,12 +1721,13 @@ fn publish_context_inner(
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     f.write_all(&bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    let written_stamp = f.metadata().ok().and_then(|m| file_stamp_from_meta(&m));
     drop(f);
     fs::rename(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename {}: {e}", target.display())
     })?;
-    if let (Some(stamp), Some(wm)) = (target_file_stamp(&target), watermark) {
+    if let (Some(stamp), Some((db_key, wm))) = (written_stamp, db_watermark) {
         store_context_watermark(target, db_key, wm, stamp);
     }
     Ok(ContextPublishOutcome::Written)
@@ -1905,18 +2016,6 @@ mod tests {
 
         let conn = open_db(&home.join("trace.db")).unwrap();
 
-        // Confirm watermark queries use covering indexes rather than scanning full table rows.
-        for sql in [
-            "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(ts_ms), 0), COALESCE(MAX(rowid), 0), COUNT(*) FROM turns",
-            "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(id), 0), COUNT(*) FROM otel_events",
-        ] {
-            let plan: String = conn.query_row(sql, [], |r| r.get::<_, String>(3)).unwrap();
-            assert!(
-                plan.contains("COVERING INDEX"),
-                "expected covering index for `{sql}`, got `{plan}`"
-            );
-        }
-
         conn.execute(
             "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
              cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est)
@@ -1934,7 +2033,7 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
         assert_eq!(parsed["sessions"]["sess-a"]["prompt_tok_est"], 12000);
 
-        // Unchanged DB short-circuits via watermark before full scans.
+        // Unchanged DB short-circuits via O(1) watermark without scanning tables.
         assert_eq!(
             publish_context_inner(&conn, &home, env_xdg).unwrap(),
             ContextPublishOutcome::SkippedWatermark
@@ -1947,6 +2046,53 @@ mod tests {
             ContextPublishOutcome::Written
         );
         assert!(ctx_path.is_file());
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // Externally corrupted context.json bypasses the short-circuit and rewrites.
+        fs::write(&ctx_path, b"{corrupt json").unwrap();
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+        assert_eq!(parsed["sessions"]["sess-a"]["prompt_tok_est"], 12000);
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // Externally modified valid JSON with tampered session data triggers rewrite.
+        fs::write(
+            &ctx_path,
+            b"{\"schema\":1,\"sessions\":{\"sess-a\":{\"prompt_tok_est\":1}}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+        assert_eq!(parsed["sessions"]["sess-a"]["prompt_tok_est"], 12000);
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // In-place UPDATE on turns refreshes context.json immediately.
+        conn.execute(
+            "UPDATE turns SET prompt_tok_est = 18500 WHERE session_id = 'claude:sess-a' AND seq = 0",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+        assert_eq!(parsed["sessions"]["sess-a"]["prompt_tok_est"], 18500);
         assert_eq!(
             publish_context_inner(&conn, &home, env_xdg).unwrap(),
             ContextPublishOutcome::SkippedWatermark
@@ -2009,7 +2155,256 @@ mod tests {
             ContextPublishOutcome::SkippedWatermark
         );
 
+        // WAL checkpoint/reset re-caches cleanly and subsequent writes still invalidate.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedUnchanged
+        );
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
         drop(conn);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn publish_context_watermark_detects_upsert_session_same_and_separate_conn() {
+        let home = std::env::temp_dir().join(format!("traka-ctx-upsert-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let stack_dir = home.join("xdg-state/agent-stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let xdg = home.join("xdg-state");
+        let env_xdg = |k: &str| match k {
+            "XDG_STATE_HOME" => Some(xdg.as_os_str().to_os_string()),
+            _ => None,
+        };
+
+        let db_path = home.join("trace.db");
+        let mut conn1 = open_db(&db_path).unwrap();
+
+        let make_session = |prompt_tok_est: u64, mtime_ms: i64| -> (FileMeta, SessionData) {
+            let file = FileMeta {
+                path: "/tmp/sess-upsert.jsonl".into(),
+                harness: "claude".into(),
+                session_id: "claude:sess-upsert".into(),
+                mtime_ms,
+                size_bytes: 512,
+            };
+            let data = SessionData {
+                id: "claude:sess-upsert".into(),
+                harness: "claude".into(),
+                started_ms: Some(1700000001000),
+                ended_ms: Some(1700000001000),
+                turns: vec![TurnRow {
+                    seq: 0,
+                    ts_ms: 1700000001000,
+                    input_tok: 100,
+                    output_tok: 10,
+                    prompt_tok_est,
+                    ..TurnRow::default()
+                }],
+                ..SessionData::default()
+            };
+            (file, data)
+        };
+
+        let run_upsert = |conn: &mut Connection, prompt_tok_est: u64, mtime_ms: i64| {
+            let (file, data) = make_session(prompt_tok_est, mtime_ms);
+            let tx = conn.transaction().unwrap();
+            upsert_session(&tx, &file, &data, mtime_ms, None).unwrap();
+            tx.commit().unwrap();
+        };
+
+        // Initial upsert & publish.
+        run_upsert(&mut conn1, 15000, 1700000001000);
+        let initial_rowid: i64 = conn1
+            .query_row(
+                "SELECT rowid FROM turns WHERE session_id = 'claude:sess-upsert'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            publish_context_inner(&conn1, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        let ctx_path = stack_dir.join("context.json");
+        let read_tok = || -> u64 {
+            let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+            parsed["sessions"]["sess-upsert"]["prompt_tok_est"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(read_tok(), 15000);
+        assert_eq!(
+            publish_context_inner(&conn1, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // Same-connection upsert_session re-indexes the tail session via DELETE+INSERT with identical
+        // turn count, ts_ms, and reused rowid, but updated prompt_tok_est.
+        run_upsert(&mut conn1, 27000, 1700000002000);
+        let same_conn_rowid: i64 = conn1
+            .query_row(
+                "SELECT rowid FROM turns WHERE session_id = 'claude:sess-upsert'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(same_conn_rowid, initial_rowid);
+        assert_eq!(
+            publish_context_inner(&conn1, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        assert_eq!(read_tok(), 27000);
+        assert_eq!(
+            publish_context_inner(&conn1, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // Separate connection commits upsert_session with identical rowid/count/ts_ms;
+        // publishing from conn1 immediately sees the update.
+        let mut conn2 = open_db(&db_path).unwrap();
+        run_upsert(&mut conn2, 39000, 1700000003000);
+        let sep_conn_rowid: i64 = conn2
+            .query_row(
+                "SELECT rowid FROM turns WHERE session_id = 'claude:sess-upsert'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sep_conn_rowid, initial_rowid);
+        assert_eq!(
+            publish_context_inner(&conn1, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        assert_eq!(read_tok(), 39000);
+        assert_eq!(
+            publish_context_inner(&conn1, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // Separate connection commits upsert_session, then a brand-new connection (data_version=1,
+        // total_changes=0) publishes and must NOT hit the stale cache entry.
+        run_upsert(&mut conn2, 48000, 1700000004000);
+        drop(conn2);
+        drop(conn1);
+        let conn3 = open_db(&db_path).unwrap();
+        assert_eq!(
+            publish_context_inner(&conn3, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        assert_eq!(read_tok(), 48000);
+        assert_eq!(
+            publish_context_inner(&conn3, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        drop(conn3);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn publish_context_watermark_switches_db_and_bypasses_memory_db() {
+        let home = std::env::temp_dir().join(format!("traka-ctx-dbkey-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let stack_dir = home.join("xdg-state/agent-stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let xdg = home.join("xdg-state");
+        let env_xdg = |k: &str| match k {
+            "XDG_STATE_HOME" => Some(xdg.as_os_str().to_os_string()),
+            _ => None,
+        };
+        let ctx_path = stack_dir.join("context.json");
+
+        // Switching to a different DB file targeting the same context.json must refresh.
+        let conn_a = open_db(&home.join("trace-a.db")).unwrap();
+        conn_a
+            .execute(
+                "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
+                 cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est)
+                 VALUES ('claude:sess-a', 0, 'claude', 1700000001000, 100, 0, 0, 0, 10, 0, 11000)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            publish_context_inner(&conn_a, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        assert_eq!(
+            publish_context_inner(&conn_a, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        let conn_b = open_db(&home.join("trace-b.db")).unwrap();
+        conn_b
+            .execute(
+                "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
+                 cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est)
+                 VALUES ('claude:sess-b', 0, 'claude', 1700000002000, 100, 0, 0, 0, 10, 0, 22000)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            publish_context_inner(&conn_b, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+        let sessions = parsed["sessions"].as_object().unwrap();
+        assert!(!sessions.contains_key("sess-a"));
+        assert_eq!(sessions["sess-b"]["prompt_tok_est"], 22000);
+        assert_eq!(
+            publish_context_inner(&conn_b, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // Distinct :memory: DBs return None for DbKey and bypass the process-global cache completely.
+        let mem1 = open_db(Path::new(":memory:")).unwrap();
+        let mem2 = open_db(Path::new(":memory:")).unwrap();
+        assert!(current_db_key(&mem1).is_none());
+        assert!(current_db_key(&mem2).is_none());
+
+        mem1.execute(
+            "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
+             cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est)
+             VALUES ('claude:mem-1', 0, 'claude', 1700000003000, 100, 0, 0, 0, 10, 0, 31000)",
+            [],
+        )
+        .unwrap();
+        mem2.execute(
+            "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
+             cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est)
+             VALUES ('claude:mem-2', 0, 'claude', 1700000004000, 100, 0, 0, 0, 10, 0, 42000)",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            publish_context_inner(&mem1, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        // Must NOT return SkippedWatermark for :memory: DBs.
+        assert_eq!(
+            publish_context_inner(&mem1, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedUnchanged
+        );
+        // Second :memory: DB must not collide with the first and must immediately overwrite.
+        assert_eq!(
+            publish_context_inner(&mem2, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+        let sessions = parsed["sessions"].as_object().unwrap();
+        assert!(!sessions.contains_key("mem-1"));
+        assert_eq!(sessions["mem-2"]["prompt_tok_est"], 42000);
+
+        drop(mem2);
+        drop(mem1);
+        drop(conn_b);
+        drop(conn_a);
         fs::remove_dir_all(&home).unwrap();
     }
 }
