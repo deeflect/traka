@@ -393,7 +393,7 @@ fn handle_client(
     };
 
     let started = Instant::now();
-    let target_url = format!("{upstream}{path}");
+    let target_url = format!("{}{path}", upstream.trim_end_matches('/'));
     let mut req_builder = ureq::http::Request::builder().method(method).uri(&target_url);
     for (k, v) in &headers {
         req_builder = req_builder.header(k.as_str(), v.as_str());
@@ -433,12 +433,18 @@ fn handle_client(
             out_headers.push_str(&format!("{k}: {v}\r\n"));
         }
     }
-    let resp_body = resp
+    let resp_body = match resp
         .into_body()
         .into_with_config()
         .limit(MAX_BODY as u64)
         .read_to_vec()
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(b) => b,
+        Err(e) => {
+            write_http_status(&stream, 502, "Bad Gateway", "");
+            return Err(e.to_string());
+        }
+    };
     out_headers.push_str(&format!("Content-Length: {}\r\n\r\n", resp_body.len()));
 
     let mut out_stream = reader.into_inner();
@@ -642,7 +648,7 @@ mod tests {
                 "PATCH",
                 "{\"y\":2}",
                 "HTTP/1.1 429 Too Many Requests",
-                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 9\r\n\r\nthrottled",
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Encoding: identity\r\nContent-Length: 9\r\n\r\nthrottled",
                 "HTTP/1.1 429 Too Many Requests\r\n",
                 "throttled",
             ),
@@ -680,12 +686,20 @@ mod tests {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut first = String::new();
                 r.read_line(&mut first).unwrap();
+                let mut req_len = 0usize;
                 loop {
                     let mut h = String::new();
                     r.read_line(&mut h).unwrap();
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        req_len = v.trim().parse().unwrap_or(0);
+                    }
                     if h == "\r\n" || h.is_empty() {
                         break;
                     }
+                }
+                if req_len > 0 {
+                    let mut drain = vec![0u8; req_len];
+                    let _ = r.read_exact(&mut drain);
                 }
                 s.write_all(&raw_resp).unwrap();
                 first

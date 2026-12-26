@@ -298,14 +298,18 @@ fn archive_files_tar_zstd(
     let mut list_body = Vec::new();
     for p in ready {
         #[cfg(unix)]
-        {
+        let raw_bytes = {
             use std::os::unix::ffi::OsStrExt;
-            list_body.extend_from_slice(p.as_os_str().as_bytes());
-        }
+            p.as_os_str().as_bytes()
+        };
         #[cfg(not(unix))]
-        {
-            list_body.extend_from_slice(p.to_string_lossy().as_bytes());
+        let raw_bytes = p.to_string_lossy().into_owned();
+        #[cfg(not(unix))]
+        let raw_bytes = raw_bytes.as_bytes();
+        if raw_bytes.contains(&0) {
+            return Err("path contains NUL byte".into());
         }
+        list_body.extend_from_slice(raw_bytes);
         list_body.push(0);
     }
     fs::write(list_file, list_body).map_err(|e| e.to_string())?;
@@ -322,13 +326,27 @@ fn archive_files_tar_zstd(
             let _ = tar_child.wait();
             return Err("failed to capture tar stdout".into());
         };
-        let zstd_status = Command::new(zstd)
+        let mut zstd_cmd = Command::new(zstd);
+        zstd_cmd
             .args(["-19", "-T0", "-f", "-o"])
             .arg(tar_zst)
-            .stdin(Stdio::from(tar_stdout))
-            .status();
+            .stdin(Stdio::from(tar_stdout));
+        let mut zstd_child = match zstd_cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                drop(zstd_cmd);
+                let _ = tar_child.kill();
+                let _ = tar_child.wait();
+                return Err(e.to_string());
+            }
+        };
+        // Close parent's copy of the pipe read end immediately so `tar` gets EPIPE if `zstd` exits early.
+        drop(zstd_cmd);
+        let zstd_status = zstd_child.wait().map_err(|e| e.to_string())?;
+        if !zstd_status.success() {
+            let _ = tar_child.kill();
+        }
         let tar_status = tar_child.wait().map_err(|e| e.to_string())?;
-        let zstd_status = zstd_status.map_err(|e| e.to_string())?;
         if !tar_status.success() || !zstd_status.success() {
             return Err("tar/zstd archive failed".into());
         }
@@ -533,8 +551,9 @@ mod tests {
         let old = UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
         let normal = sub_dir.join("agent-1.jsonl");
         let newline_path = sub_dir.join("agent\ninjected.jsonl");
+        let cr_path = sub_dir.join("agent\rcarriage.jsonl");
         let outside_target = outside_dir.join("keep.jsonl");
-        for f in [&normal, &newline_path, &outside_target] {
+        for f in [&normal, &newline_path, &cr_path, &outside_target] {
             fs::write(f, b"{\"turn\":1}\n").unwrap();
             fs::OpenOptions::new().write(true).open(f).unwrap().set_modified(old).unwrap();
         }
@@ -554,7 +573,7 @@ mod tests {
         archive_files_tar_zstd(
             &real_tar,
             &weird_zstd,
-            &[normal.clone(), newline_path.clone()],
+            &[normal.clone(), newline_path.clone(), cr_path.clone()],
             &direct_list,
             &direct_zst,
         )
@@ -563,11 +582,21 @@ mod tests {
         assert!(Command::new(&weird_zstd).arg("-t").arg(&direct_zst).status().unwrap().success());
         fs::remove_file(&direct_zst).unwrap();
 
-        // Verify end-to-end cold_archive prunes indexed real subagent files (including newline filename)
+        // Verify early zstd failure on a >pipe-buffer payload does not deadlock and cleans up temp files.
+        let big_file = root.join("big.jsonl");
+        fs::write(&big_file, vec![b'x'; 256 * 1024]).unwrap();
+        let fail_list = archive_dir.join("fail.files");
+        let fail_zst = archive_dir.join("fail.tar.zst");
+        let false_bin = db::resolve_bin("false", &["/usr/bin/false", "/bin/false"]);
+        assert!(archive_files_tar_zstd(&real_tar, &false_bin, &[big_file], &fail_list, &fail_zst).is_err());
+        assert!(!fail_list.exists());
+        assert!(!fail_zst.exists());
+
+        // Verify end-to-end cold_archive prunes indexed real subagent files (including newline/CR filenames)
         // while skipping symlinked files and preserving out-of-tree targets.
         let db_path = root.join("trace.db");
         let conn = db::open_db(&db_path).unwrap();
-        for (i, p) in [&normal, &newline_path, &symlink_in_sub, &outside_target].iter().enumerate() {
+        for (i, p) in [&normal, &newline_path, &cr_path, &symlink_in_sub, &outside_target].iter().enumerate() {
             conn.execute(
                 "INSERT INTO files (path, harness, session_id, mtime_ms, size_bytes, indexed_at)
                  VALUES (?1, 'claude', ?2, 1600000000000, 11, 1600000000000)",
@@ -580,6 +609,7 @@ mod tests {
         cold_archive(&home, &db_path, 14, &archive_dir, true).unwrap();
         assert!(!normal.exists(), "indexed subagent file should be archived and pruned");
         assert!(!newline_path.exists(), "newline-named subagent file should be archived and pruned");
+        assert!(!cr_path.exists(), "CR-named subagent file should be archived and pruned");
         assert!(outside_target.exists(), "out-of-tree symlink target must never be unlinked");
         let archives: Vec<_> = fs::read_dir(&archive_dir)
             .unwrap()

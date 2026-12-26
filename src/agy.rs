@@ -74,7 +74,7 @@ impl TempDirGuard {
         for _ in 0..32 {
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
             let mut rand_bytes = [0u8; 8];
-            let _ = rng.fill(&mut rand_bytes);
+            rng.fill(&mut rand_bytes).map_err(|_| "system RNG failed".to_string())?;
             let nonce = u64::from_ne_bytes(rand_bytes);
             let cand = base.join(format!("{prefix}-{}-{seq}-{nonce:016x}", std::process::id()));
             #[cfg(unix)]
