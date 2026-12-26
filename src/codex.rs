@@ -427,6 +427,29 @@ pub fn parse_file(path: &Path) -> Result<SessionData, String> {
 }
 
 type LegacyErrorCounts = HashMap<(String, String), usize>;
+type LogEntry = (i64, i64, String, String);
+
+const CODEX_LOG_WHERE: &str = "level IN ('ERROR', 'WARN')
+    AND (level = 'ERROR' OR target LIKE '%http%' OR target LIKE '%api%' OR target LIKE '%rate%' OR target LIKE '%retry%' OR target LIKE '%stream%')";
+
+fn collect_log_rows<P: rusqlite::Params>(
+    ro_tx: &rusqlite::Transaction<'_>,
+    sql: &str,
+    params: P,
+) -> Option<Vec<LogEntry>> {
+    let mut st = ro_tx.prepare(sql).ok()?;
+    let rows = st
+        .query_map(params, |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            ))
+        })
+        .ok()?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().ok()
+}
 
 fn parse_log_cursor(sid: &str) -> Option<(&str, i64, i64)> {
     // Format: "<dev>:<ino>:<last_ts>:<last_rowid>"
@@ -462,19 +485,20 @@ pub(crate) fn ingest_codex_logs_batched(
     let cur_ino = format!("{}:{}", meta.dev(), meta.ino());
     let path_str = db.to_string_lossy();
 
-    let stored_cursor: Option<(i64, i64)> = conn
+    let Ok(stored_sid) = conn
         .query_row(
             "SELECT session_id FROM files WHERE path = ?1 AND harness = 'codex_logs'",
             [path_str.as_ref()],
             |r| r.get::<_, String>(0),
         )
         .optional()
-        .ok()
-        .flatten()
-        .and_then(|sid| {
-            let (ino, ts, rowid) = parse_log_cursor(&sid)?;
-            same_log_inode(ino, &cur_ino).then_some((ts, rowid))
-        });
+    else {
+        return 0;
+    };
+    let stored_cursor: Option<(i64, i64)> = stored_sid.and_then(|sid| {
+        let (ino, ts, rowid) = parse_log_cursor(&sid)?;
+        same_log_inode(ino, &cur_ino).then_some((ts, rowid))
+    });
 
     let uri = format!("file:{}?mode=ro&immutable=1", db.display());
     let Ok(ro) = Connection::open_with_flags(
@@ -503,78 +527,143 @@ pub(crate) fn ingest_codex_logs_batched(
         _ => None,
     };
 
-    let mut legacy_dedupe: Option<(i64, LegacyErrorCounts)> = None;
-    let (start_ts, start_id) = if let Some(prev) = active_cursor {
-        prev
+    let (entries, (next_ts, next_id)) = if let Some((start_ts, start_id)) = active_cursor {
+        let sql = format!(
+            "SELECT rowid, ts, level, target FROM logs
+             WHERE ts >= ?1
+               AND (ts > ?1 OR rowid > ?2)
+               AND {CODEX_LOG_WHERE}
+             ORDER BY ts ASC, rowid ASC
+             LIMIT ?3"
+        );
+        let Some(batch) =
+            collect_log_rows(&ro_tx, &sql, params![start_ts, start_id, batch_limit as i64])
+        else {
+            return 0;
+        };
+        let next = if batch.len() == batch_limit {
+            let &(rowid, ts, _, _) = batch.last().unwrap();
+            (ts, rowid)
+        } else {
+            (tip_ts, tip_id)
+        };
+        (batch, next)
     } else {
-        let legacy_max_ms: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(ts_ms) FROM harness_errors WHERE harness = 'codex' AND session_id IS NULL",
-                [],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
+        let Ok(legacy_max_ms) = conn.query_row(
+            "SELECT MAX(ts_ms) FROM harness_errors WHERE harness = 'codex' AND session_id IS NULL",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        ) else {
+            return 0;
+        };
         match legacy_max_ms.map(|ms| ms.div_euclid(1_000)) {
-            Some(lts) if tip_ts >= lts => {
+            // DB rolled back or inode replaced with a snapshot older than already-ingested logs:
+            // anchor cursor at `(tip_ts, tip_id)` without re-ingesting historical rows.
+            Some(lts) if tip_ts < lts => (Vec::new(), (tip_ts, tip_id)),
+            Some(lts) => {
                 let mut counts: LegacyErrorCounts = HashMap::new();
-                if let Ok(mut st) = conn.prepare(
+                let Ok(mut st) = conn.prepare(
                     "SELECT COALESCE(level, ''), COALESCE(target, '') FROM harness_errors
                      WHERE harness = 'codex' AND session_id IS NULL AND ts_ms = ?1",
-                ) {
-                    if let Ok(rows) = st.query_map([lts * 1_000], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    }) {
-                        for pair in rows.flatten() {
-                            *counts.entry(pair).or_insert(0) += 1;
+                ) else {
+                    return 0;
+                };
+                let Ok(rows) = st.query_map([lts.saturating_mul(1_000)], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) else {
+                    return 0;
+                };
+                for pair in rows {
+                    let Ok(pair) = pair else {
+                        return 0;
+                    };
+                    *counts.entry(pair).or_insert(0) += 1;
+                }
+
+                // Drain all matching rows at `ts == lts` in one pass before applying
+                // `batch_limit` to `ts > lts` so multiset dedupe never splits across calls.
+                let eq_sql = format!(
+                    "SELECT rowid, ts, level, target FROM logs
+                     WHERE ts = ?1
+                       AND {CODEX_LOG_WHERE}
+                     ORDER BY rowid ASC"
+                );
+                let Some(lts_rows) = collect_log_rows(&ro_tx, &eq_sql, params![lts]) else {
+                    return 0;
+                };
+                let last_lts_rowid = lts_rows.last().map(|r| r.0);
+                let mut filtered = Vec::with_capacity(lts_rows.len().min(batch_limit));
+                for (rowid, ts, level, target) in lts_rows {
+                    if let Some(c) = counts.get_mut(&(level.clone(), target.clone())) {
+                        if *c > 0 {
+                            *c -= 1;
+                            continue;
                         }
                     }
+                    filtered.push((rowid, ts, level, target));
                 }
-                legacy_dedupe = Some((lts, counts));
-                (lts, 0)
-            }
-            _ => (i64::MIN, 0),
-        }
-    };
 
-    let sql = "SELECT rowid, ts, level, target FROM logs
-               WHERE ts >= ?1
-                 AND (ts > ?1 OR rowid > ?2)
-                 AND level IN ('ERROR', 'WARN')
-                 AND (level = 'ERROR' OR target LIKE '%http%' OR target LIKE '%api%' OR target LIKE '%rate%' OR target LIKE '%retry%' OR target LIKE '%stream%')
-               ORDER BY ts ASC, rowid ASC
-               LIMIT ?3";
-    let entries: Vec<(i64, i64, String, String)> = {
-        let Ok(mut st) = ro_tx.prepare(sql) else {
-            return 0;
-        };
-        let Ok(rows) = st.query_map(params![start_ts, start_id, batch_limit as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        }) else {
-            return 0;
-        };
-        rows.flatten().collect()
+                let remaining = batch_limit.saturating_sub(filtered.len());
+                let next = if tip_ts == lts {
+                    (tip_ts, tip_id)
+                } else if remaining == 0 {
+                    (lts, last_lts_rowid.unwrap_or(i64::MAX))
+                } else {
+                    let gt_sql = format!(
+                        "SELECT rowid, ts, level, target FROM logs
+                         WHERE ts > ?1
+                           AND {CODEX_LOG_WHERE}
+                         ORDER BY ts ASC, rowid ASC
+                         LIMIT ?2"
+                    );
+                    let Some(gt_rows) =
+                        collect_log_rows(&ro_tx, &gt_sql, params![lts, remaining as i64])
+                    else {
+                        return 0;
+                    };
+                    let next = if gt_rows.len() == remaining {
+                        let &(rowid, ts, _, _) = gt_rows.last().unwrap();
+                        (ts, rowid)
+                    } else {
+                        (tip_ts, tip_id)
+                    };
+                    filtered.extend(gt_rows);
+                    next
+                };
+                (filtered, next)
+            }
+            None => {
+                // Fresh start: no `rowid > 0` floor so non-positive rowids (`<= 0`) are included.
+                let sql = format!(
+                    "SELECT rowid, ts, level, target FROM logs
+                     WHERE ts >= ?1
+                       AND {CODEX_LOG_WHERE}
+                     ORDER BY ts ASC, rowid ASC
+                     LIMIT ?2"
+                );
+                let Some(batch) =
+                    collect_log_rows(&ro_tx, &sql, params![i64::MIN, batch_limit as i64])
+                else {
+                    return 0;
+                };
+                let next = if batch.len() == batch_limit {
+                    let &(rowid, ts, _, _) = batch.last().unwrap();
+                    (ts, rowid)
+                } else {
+                    (tip_ts, tip_id)
+                };
+                (batch, next)
+            }
+        }
     };
     drop(ro_tx);
     drop(ro);
-
-    let (next_ts, next_id) = if entries.len() == batch_limit {
-        let &(rowid, ts, _, _) = entries.last().unwrap();
-        (ts, rowid)
-    } else {
-        (tip_ts, tip_id)
-    };
 
     let Ok(tx) = conn.unchecked_transaction() else {
         return 0;
     };
     let mut added = 0;
-    {
+    if !entries.is_empty() {
         let Ok(mut ins) = tx.prepare_cached(
             "INSERT INTO harness_errors (harness, ts_ms, session_id, level, target, status_code, kind)
              VALUES ('codex', ?1, NULL, ?2, ?3, NULL, 'codex_log')",
@@ -582,33 +671,32 @@ pub(crate) fn ingest_codex_logs_batched(
             return 0;
         };
         for (_rowid, ts, level, target) in entries {
-            if let Some((lts, ref mut counts)) = legacy_dedupe {
-                if ts == lts {
-                    if let Some(c) = counts.get_mut(&(level.clone(), target.clone())) {
-                        if *c > 0 {
-                            *c -= 1;
-                            continue;
-                        }
-                    }
-                }
+            if ins
+                .execute(params![ts.saturating_mul(1_000), level, target])
+                .is_err()
+            {
+                return 0;
             }
-            if ins.execute(params![ts * 1000, level, target]).is_ok() {
-                added += 1;
-            }
+            added += 1;
         }
     }
     let sid_tag = format!("{cur_ino}:{next_ts}:{next_id}");
-    let _ = tx.execute(
-        "INSERT OR REPLACE INTO files (path, harness, session_id, mtime_ms, size_bytes, indexed_at)
-         VALUES (?1, 'codex_logs', ?2, ?3, ?4, ?5)",
-        params![
-            path_str.as_ref(),
-            sid_tag,
-            next_ts.saturating_mul(1_000),
-            next_id,
-            Timestamp::now().as_millisecond(),
-        ],
-    );
+    if tx
+        .execute(
+            "INSERT OR REPLACE INTO files (path, harness, session_id, mtime_ms, size_bytes, indexed_at)
+             VALUES (?1, 'codex_logs', ?2, ?3, ?4, ?5)",
+            params![
+                path_str.as_ref(),
+                sid_tag,
+                next_ts.saturating_mul(1_000),
+                next_id,
+                Timestamp::now().as_millisecond(),
+            ],
+        )
+        .is_err()
+    {
+        return 0;
+    }
     if tx.commit().is_err() {
         return 0;
     }
@@ -777,6 +865,272 @@ mod tests {
 
         drop(db);
         drop(legacy_db);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn codex_logs_older_tip_after_rollback_or_inode_swap_never_reingests_history() {
+        let home =
+            std::env::temp_dir().join(format!("traka-codex-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let logs_path = codex_dir.join("logs_2.sqlite");
+        let init_logs_schema = |c: &Connection| {
+            c.execute_batch(
+                "CREATE TABLE logs (
+                    id INTEGER PRIMARY KEY,
+                    ts INTEGER NOT NULL,
+                    ts_nanos INTEGER NOT NULL DEFAULT 0,
+                    level TEXT NOT NULL,
+                    target TEXT NOT NULL
+                );
+                CREATE INDEX idx_logs_ts ON logs(ts DESC, ts_nanos DESC, id DESC);",
+            )
+            .unwrap();
+        };
+
+        let logs_db = Connection::open(&logs_path).unwrap();
+        init_logs_schema(&logs_db);
+        // Include non-positive rowids (-5 and 0) to verify fresh start never skips `rowid <= 0`.
+        for (id, ts, target) in [
+            (-5i64, 1_700_000_000i64, "codex::err_neg5"),
+            (0, 1_700_000_000, "codex::err_zero"),
+            (1, 1_700_000_010, "codex::err_10"),
+            (2, 1_700_000_020, "codex::err_20"),
+            (3, 1_700_000_030, "codex::err_30"),
+        ] {
+            logs_db
+                .execute(
+                    "INSERT INTO logs (id, ts, level, target) VALUES (?1, ?2, 'ERROR', ?3)",
+                    params![id, ts, target],
+                )
+                .unwrap();
+        }
+        drop(logs_db);
+
+        let db = crate::db::open_db(&home.join("trace.db")).unwrap();
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 2);
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 2);
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 1);
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 0);
+
+        let err_count = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM harness_errors WHERE harness = 'codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(err_count(&db), 5);
+
+        // 1. Same-inode rollback: newest rows deleted so `tip_ts` (..010) < `lts` (..030).
+        let logs_db = Connection::open(&logs_path).unwrap();
+        logs_db
+            .execute("DELETE FROM logs WHERE ts >= 1700000020", [])
+            .unwrap();
+        drop(logs_db);
+
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 0);
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 0);
+        assert_eq!(err_count(&db), 5);
+
+        // 2. Inode replacement: replace `logs_2.sqlite` with a new file whose `tip_ts` (..015) < `lts` (..030).
+        let old_ino = fs::metadata(&logs_path).unwrap().ino();
+        let replacement = codex_dir.join("logs_replacement.sqlite");
+        let rep_db = Connection::open(&replacement).unwrap();
+        init_logs_schema(&rep_db);
+        for (id, ts, target) in [
+            (1i64, 1_700_000_000i64, "codex::err_neg5"),
+            (2, 1_700_000_010, "codex::err_10"),
+            (3, 1_700_000_015, "codex::err_15_historical"),
+        ] {
+            rep_db
+                .execute(
+                    "INSERT INTO logs (id, ts, level, target) VALUES (?1, ?2, 'ERROR', ?3)",
+                    params![id, ts, target],
+                )
+                .unwrap();
+        }
+        drop(rep_db);
+        fs::rename(&replacement, &logs_path).unwrap();
+        assert_ne!(fs::metadata(&logs_path).unwrap().ino(), old_ino);
+
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 0);
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 0);
+        assert_eq!(err_count(&db), 5);
+
+        // 3. Failed `files` cursor update must roll back `harness_errors` inserts atomically.
+        db.execute_batch(
+            "CREATE TRIGGER abort_codex_cursor BEFORE INSERT ON files
+             WHEN NEW.harness = 'codex_logs'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated cursor write failure');
+             END;",
+        )
+        .unwrap();
+        let rep_db = Connection::open(&logs_path).unwrap();
+        rep_db
+            .execute(
+                "INSERT INTO logs (id, ts, level, target) VALUES (4, 1700000040, 'ERROR', 'codex::err_40')",
+                [],
+            )
+            .unwrap();
+        drop(rep_db);
+
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 0);
+        assert_eq!(err_count(&db), 5);
+
+        db.execute_batch("DROP TRIGGER abort_codex_cursor;").unwrap();
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 1);
+        assert_eq!(ingest_codex_logs_batched(&db, &home, 2), 0);
+        assert_eq!(err_count(&db), 6);
+
+        drop(db);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn legacy_upgrade_dedupes_multiset_exceeding_batch_limit_at_same_ts() {
+        let home = std::env::temp_dir().join(format!(
+            "traka-codex-legacy-multiset-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let logs_path = codex_dir.join("logs_2.sqlite");
+        let logs_db = Connection::open(&logs_path).unwrap();
+        logs_db
+            .execute_batch(
+                "CREATE TABLE logs (
+                    id INTEGER PRIMARY KEY,
+                    ts INTEGER NOT NULL,
+                    ts_nanos INTEGER NOT NULL DEFAULT 0,
+                    level TEXT NOT NULL,
+                    target TEXT NOT NULL
+                );
+                CREATE INDEX idx_logs_ts ON logs(ts DESC, ts_nanos DESC, id DESC);",
+            )
+            .unwrap();
+
+        let lts = 1_700_000_100i64;
+        // 12 matching rows all at `ts == lts` (starting at non-positive rowids -1, 0, 1..=10),
+        // including 3 identical `codex::dup_target` rows to exercise multiset counting.
+        let same_ts_rows: Vec<(i64, &'static str, String)> = vec![
+            (-1, "ERROR", "codex::err_neg1".into()),
+            (0, "ERROR", "codex::err_zero".into()),
+            (1, "ERROR", "codex::dup_target".into()),
+            (2, "ERROR", "codex::err_2".into()),
+            (3, "ERROR", "codex::err_3".into()),
+            (4, "ERROR", "codex::dup_target".into()),
+            (5, "WARN", "codex::http_retry_5".into()),
+            (6, "ERROR", "codex::err_6".into()),
+            (7, "ERROR", "codex::err_7".into()),
+            (8, "ERROR", "codex::dup_target".into()),
+            (9, "ERROR", "codex::err_9".into()),
+            (10, "ERROR", "codex::err_10".into()),
+        ];
+        for (id, level, target) in &same_ts_rows {
+            logs_db
+                .execute(
+                    "INSERT INTO logs (id, ts, level, target) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, lts, level, target],
+                )
+                .unwrap();
+        }
+        drop(logs_db);
+
+        // Case A: All rows in `logs` are at `ts == lts`, `batch_limit = 3` (12 > 3),
+        // and 7 of the 12 rows (spanning first, middle, 2 of 3 `dup_target`, and last rowid 10)
+        // already exist in `harness_errors` before cursor upgrade.
+        let legacy_a = crate::db::open_db(&home.join("legacy_a.db")).unwrap();
+        for idx in [0usize, 1, 2, 4, 5, 7, 11] {
+            let (_, level, ref target) = same_ts_rows[idx];
+            legacy_a
+                .execute(
+                    "INSERT INTO harness_errors (harness, ts_ms, session_id, level, target, kind)
+                     VALUES ('codex', ?1, NULL, ?2, ?3, 'codex_log')",
+                    params![lts * 1_000, level, target],
+                )
+                .unwrap();
+        }
+        let mut added_a = 0;
+        loop {
+            let n = ingest_codex_logs_batched(&legacy_a, &home, 3);
+            if n == 0 {
+                break;
+            }
+            added_a += n;
+        }
+        assert_eq!(added_a, 5);
+        // Subsequent call must remain idempotent with 0 duplicates.
+        assert_eq!(ingest_codex_logs_batched(&legacy_a, &home, 3), 0);
+
+        let fetch_multiset = |c: &Connection| -> Vec<(i64, String, String)> {
+            let mut v: Vec<(i64, String, String)> = c
+                .prepare(
+                    "SELECT ts_ms, level, target FROM harness_errors
+                     WHERE harness = 'codex' ORDER BY ts_ms ASC, level ASC, target ASC",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            v.sort();
+            v
+        };
+        let mut expected_a: Vec<(i64, String, String)> = same_ts_rows
+            .iter()
+            .map(|(_, lvl, tgt)| (lts * 1_000, (*lvl).to_string(), tgt.clone()))
+            .collect();
+        expected_a.sort();
+        assert_eq!(fetch_multiset(&legacy_a), expected_a);
+
+        // Case B: All 12 rows at `ts == lts` already exist in `harness_errors` (> batch_limit = 3),
+        // plus 5 newer rows at `ts = lts + 1` that must still drain across batched calls.
+        let logs_db = Connection::open(&logs_path).unwrap();
+        for i in 0..5 {
+            logs_db
+                .execute(
+                    "INSERT INTO logs (id, ts, level, target) VALUES (?1, ?2, 'ERROR', ?3)",
+                    params![20 + i, lts + 1, format!("codex::next_sec_{i}")],
+                )
+                .unwrap();
+        }
+        drop(logs_db);
+
+        let legacy_b = crate::db::open_db(&home.join("legacy_b.db")).unwrap();
+        for (_, level, target) in &same_ts_rows {
+            legacy_b
+                .execute(
+                    "INSERT INTO harness_errors (harness, ts_ms, session_id, level, target, kind)
+                     VALUES ('codex', ?1, NULL, ?2, ?3, 'codex_log')",
+                    params![lts * 1_000, level, target],
+                )
+                .unwrap();
+        }
+        assert_eq!(ingest_codex_logs_batched(&legacy_b, &home, 3), 3);
+        assert_eq!(ingest_codex_logs_batched(&legacy_b, &home, 3), 2);
+        assert_eq!(ingest_codex_logs_batched(&legacy_b, &home, 3), 0);
+
+        let mut expected_b = expected_a;
+        for i in 0..5 {
+            expected_b.push((
+                (lts + 1) * 1_000,
+                "ERROR".to_string(),
+                format!("codex::next_sec_{i}"),
+            ));
+        }
+        expected_b.sort();
+        assert_eq!(fetch_multiset(&legacy_b), expected_b);
+
+        drop(legacy_a);
+        drop(legacy_b);
         fs::remove_dir_all(&home).unwrap();
     }
 }
