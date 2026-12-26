@@ -14,7 +14,7 @@ use jiff::Timestamp;
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
-use crate::db::{lock_db, open_db, publish_context, QuotaCache};
+use crate::db::{lock_db_timeout, open_db, publish_context, QuotaCache};
 use crate::{live, t3};
 
 pub(crate) fn format_otel_env_warning(existing: Option<&str>, port: u16) -> Option<String> {
@@ -61,6 +61,8 @@ pub fn print_env(port: u16) {
 
 const MAX_OTLP_BODY: usize = 4 * 1024 * 1024;
 const FORWARD_QUEUE_CAP: usize = 64;
+const BG_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn otel_lock_path(db_path: &Path) -> Option<PathBuf> {
     let s = db_path.as_os_str();
@@ -204,6 +206,36 @@ fn open_ingest_db(quota_db: &Path) -> Option<Connection> {
     open_db(quota_db).ok()
 }
 
+fn run_background_tick(
+    quota_db: &Path,
+    t3_home: &Path,
+    conn: &mut Connection,
+    quota: &mut QuotaCache,
+    ticks: &mut u32,
+    lock_timeout: Duration,
+) -> Result<(), String> {
+    let _guard = lock_db_timeout(quota_db, lock_timeout)?;
+    if let Err(e) = live::drain_hook_queue(conn, t3_home) {
+        eprintln!("hook queue drain: {e}");
+    }
+    quota.ingest(conn);
+    if let Err(e) = t3::ingest(conn, t3_home, false) {
+        eprintln!("T3 ingest: {e}");
+    }
+    if let Err(e) = publish_context(conn, t3_home) {
+        eprintln!("context publish: {e}");
+    }
+    *ticks = ticks.wrapping_add(1);
+    if (*ticks).is_multiple_of(15) {
+        let mut wal = quota_db.as_os_str().to_os_string();
+        wal.push("-wal");
+        if fs::metadata(PathBuf::from(wal)).is_ok_and(|m| m.len() > 0) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+    Ok(())
+}
+
 pub fn listen(home: &Path, db_path: &Path, port: u16, forward: Option<&str>) -> Result<(), String> {
     let forwarder = match forward {
         Some(url) => Some(Forwarder::spawn(url, port)?),
@@ -234,24 +266,15 @@ pub fn listen(home: &Path, db_path: &Path, port: u16, forward: Option<&str>) -> 
         loop {
             conn = conn.or_else(|| open_ingest_db(&quota_db));
             if let Some(conn) = &mut conn {
-                let _guard = lock_db(&quota_db);
-                if let Err(e) = live::drain_hook_queue(conn, &t3_home) {
-                    eprintln!("hook queue drain: {e}");
-                }
-                quota.ingest(conn);
-                if let Err(e) = t3::ingest(conn, &t3_home, false) {
-                    eprintln!("T3 ingest: {e}");
-                }
-                if let Err(e) = publish_context(conn, &t3_home) {
-                    eprintln!("context publish: {e}");
-                }
-                ticks = ticks.wrapping_add(1);
-                if ticks.is_multiple_of(15) {
-                    let mut wal = quota_db.as_os_str().to_os_string();
-                    wal.push("-wal");
-                    if fs::metadata(PathBuf::from(wal)).is_ok_and(|m| m.len() > 0) {
-                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                    }
+                if let Err(e) = run_background_tick(
+                    &quota_db,
+                    &t3_home,
+                    conn,
+                    &mut quota,
+                    &mut ticks,
+                    BG_LOCK_TIMEOUT,
+                ) {
+                    eprintln!("background tick skipped ({e})");
                 }
             }
             thread::sleep(Duration::from_secs(60));
@@ -280,6 +303,16 @@ fn handle_request_with(
     conn: &Connection,
     reader: &mut impl BufRead,
     forwarder: Option<&Forwarder>,
+) -> &'static str {
+    handle_request_with_timeout(db_path, conn, reader, forwarder, HTTP_LOCK_TIMEOUT)
+}
+
+fn handle_request_with_timeout(
+    db_path: &Path,
+    conn: &Connection,
+    reader: &mut impl BufRead,
+    forwarder: Option<&Forwarder>,
+    lock_timeout: Duration,
 ) -> &'static str {
     const BAD_REQUEST: &str = "400 Bad Request";
     let mut line = String::new();
@@ -359,7 +392,13 @@ fn handle_request_with(
     if let Some(fwd) = forwarder {
         fwd.try_forward(&req_path, &fwd_headers, &body);
     }
-    let _guard = lock_db(db_path);
+    let _guard = match lock_db_timeout(db_path, lock_timeout) {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("otlp ingest skipped ({e})");
+            return "503 Service Unavailable";
+        }
+    };
     match ingest_otlp_json(conn, kind, &body) {
         Ok(_) => "200 OK",
         Err(IngestError::Payload) => BAD_REQUEST,
@@ -1253,5 +1292,123 @@ mod tests {
         drop(guard);
         assert!(!is_listener_active(&db));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lock_contention_and_failure_prevent_unlocked_ingest() {
+        let home = std::env::temp_dir().join(format!("traka-otel-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(".local/state/agent-stack")).unwrap();
+        let db_path = home.join("trace.db");
+        let mut conn = open_db(&db_path).unwrap();
+
+        let t3_log = t3::resolve_events_path(&home);
+        fs::create_dir_all(t3_log.parent().unwrap()).unwrap();
+        fs::write(&t3_log, "{\"event\":\"sample\",\"ts\":\"2026-12-11T00:00:00Z\"}\n").unwrap();
+
+        let payload = log_batch(json!([{"eventName": "codex.api_request"}])).to_string();
+        let make_req = || {
+            format!(
+                "POST /v1/logs HTTP/1.1\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            )
+        };
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+
+        let mut quota = QuotaCache::new(&home);
+        let mut ticks = 0u32;
+
+        // 1. Contention: another writer holds <db_path>.lock -> both HTTP ingest and background tick abort cleanly.
+        let held = crate::db::lock_db(&db_path).unwrap();
+        let status = handle_request_with_timeout(
+            &db_path,
+            &conn,
+            &mut std::io::Cursor::new(make_req()),
+            None,
+            Duration::from_millis(40),
+        );
+        assert_eq!(status, "503 Service Unavailable");
+        assert_eq!(count(&conn, "otel_events"), 0);
+
+        let bg_err = run_background_tick(
+            &db_path,
+            &home,
+            &mut conn,
+            &mut quota,
+            &mut ticks,
+            Duration::from_millis(40),
+        )
+        .unwrap_err();
+        assert!(bg_err.contains("busy"), "unexpected err: {bg_err}");
+        assert_eq!(ticks, 0);
+        assert_eq!(count(&conn, "t3_events"), 0);
+        assert!(!home.join(".local/state/agent-stack/context.json").exists());
+
+        // 2. Brief contention that clears within timeout succeeds on retry.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            drop(held);
+        });
+        let status = handle_request_with_timeout(
+            &db_path,
+            &conn,
+            &mut std::io::Cursor::new(make_req()),
+            None,
+            Duration::from_millis(500),
+        );
+        releaser.join().unwrap();
+        assert_eq!(status, "200 OK");
+        assert_eq!(count(&conn, "otel_events"), 1);
+
+        run_background_tick(
+            &db_path,
+            &home,
+            &mut conn,
+            &mut quota,
+            &mut ticks,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert_eq!(ticks, 1);
+        assert_eq!(count(&conn, "t3_events"), 1);
+        assert!(home.join(".local/state/agent-stack/context.json").is_file());
+
+        // 3. Hard lock failure (lock path obstructed by a directory) prevents unlocked writes immediately.
+        let lock_path = crate::db::db_lock_path(&db_path).unwrap();
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+
+        let status = handle_request_with_timeout(
+            &db_path,
+            &conn,
+            &mut std::io::Cursor::new(make_req()),
+            None,
+            Duration::from_millis(200),
+        );
+        assert_eq!(status, "503 Service Unavailable");
+        assert_eq!(count(&conn, "otel_events"), 1);
+
+        assert!(run_background_tick(
+            &db_path,
+            &home,
+            &mut conn,
+            &mut quota,
+            &mut ticks,
+            Duration::from_millis(200),
+        )
+        .is_err());
+        assert_eq!(ticks, 1);
+
+        fs::remove_dir(&lock_path).unwrap();
+        let integrity: String = conn
+            .pragma_query_value(None, "integrity_check", |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+
+        drop(conn);
+        fs::remove_dir_all(&home).unwrap();
     }
 }
