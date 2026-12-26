@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 use rusqlite::{params, Connection, Transaction};
@@ -89,8 +90,7 @@ pub fn db_lock_path(db_path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(lock))
 }
 
-/// Acquires an exclusive advisory `flock` on `<db_path>.lock` to serialize writers (`otel-listen` & `sync`).
-pub fn lock_db(db_path: &Path) -> Result<Option<File>, String> {
+fn open_db_lock_file(db_path: &Path) -> Result<Option<(PathBuf, File)>, String> {
     let Some(lock_path) = db_lock_path(db_path) else {
         return Ok(None);
     };
@@ -109,8 +109,50 @@ pub fn lock_db(db_path: &Path) -> Result<Option<File>, String> {
         .mode(0o600)
         .open(&lock_path)
         .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
-    file.lock().map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
-    Ok(Some(file))
+    Ok(Some((lock_path, file)))
+}
+
+/// Acquires an exclusive advisory `flock` on `<db_path>.lock` to serialize writers (`otel-listen` & `sync`).
+pub fn lock_db(db_path: &Path) -> Result<Option<File>, String> {
+    let Some((lock_path, file)) = open_db_lock_file(db_path)? else {
+        return Ok(None);
+    };
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("lock {}: {e}", lock_path.display())),
+        }
+    }
+}
+
+/// Like [`lock_db`], but retries non-blocking `try_lock` until `timeout` elapses before failing.
+pub fn lock_db_timeout(db_path: &Path, timeout: Duration) -> Result<Option<File>, String> {
+    let Some((lock_path, file)) = open_db_lock_file(db_path)? else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "lock {} busy after {}ms",
+                        lock_path.display(),
+                        timeout.as_millis()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("lock {}: {e}", lock_path.display()));
+            }
+        }
+    }
 }
 
 pub fn tool_target(name: &str, path: Option<String>) -> (Option<String>, Option<String>) {
@@ -1262,6 +1304,120 @@ pub fn normalize_context_sid(session_id: &str) -> String {
     rest.to_owned()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContextWatermark {
+    turns_max_ts: i64,
+    turns_max_rowid: i64,
+    turns_count: i64,
+    otel_max_id: i64,
+    otel_count: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TargetStamp {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbKey {
+    path: String,
+    ino: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedContextWatermark {
+    db_key: DbKey,
+    watermark: ContextWatermark,
+    target_stamp: TargetStamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextPublishOutcome {
+    Disabled,
+    SkippedWatermark,
+    SkippedUnchanged,
+    Written,
+}
+
+fn context_watermarks() -> &'static Mutex<HashMap<PathBuf, CachedContextWatermark>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedContextWatermark>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn target_file_stamp(path: &Path) -> Option<TargetStamp> {
+    let m = fs::metadata(path).ok()?;
+    m.is_file().then_some(TargetStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        mtime: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+        len: m.len(),
+    })
+}
+
+fn current_db_key(conn: &Connection) -> DbKey {
+    let path = conn.path().unwrap_or("").to_owned();
+    let ino = (!path.is_empty())
+        .then(|| fs::metadata(&path).ok().map(|m| m.ino()))
+        .flatten();
+    DbKey { path, ino }
+}
+
+fn read_context_watermark(
+    conn: &Connection,
+    has_turns: bool,
+    has_otel: bool,
+) -> Option<ContextWatermark> {
+    let (turns_max_ts, turns_max_rowid, turns_count) = if has_turns {
+        conn.query_row(
+            "SELECT COALESCE(MAX(ts_ms), 0), COALESCE(MAX(rowid), 0), COUNT(*) FROM turns",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+        )
+        .ok()?
+    } else {
+        (0, 0, 0)
+    };
+    let (otel_max_id, otel_count) = if has_otel {
+        conn.query_row(
+            "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM otel_events",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .ok()?
+    } else {
+        (0, 0)
+    };
+    Some(ContextWatermark {
+        turns_max_ts,
+        turns_max_rowid,
+        turns_count,
+        otel_max_id,
+        otel_count,
+    })
+}
+
+fn store_context_watermark(
+    target: PathBuf,
+    db_key: DbKey,
+    watermark: ContextWatermark,
+    target_stamp: TargetStamp,
+) {
+    let mut cache = context_watermarks().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(
+        target,
+        CachedContextWatermark {
+            db_key,
+            watermark,
+            target_stamp,
+        },
+    );
+}
+
 pub fn publish_context(conn: &Connection, home: &Path) -> Result<bool, String> {
     publish_context_with_env(conn, home, |k| host_env(home, k))
 }
@@ -1271,10 +1427,18 @@ pub fn publish_context_with_env(
     home: &Path,
     env_fn: impl Fn(&str) -> Option<OsString>,
 ) -> Result<bool, String> {
+    Ok(publish_context_inner(conn, home, env_fn)? == ContextPublishOutcome::Written)
+}
+
+fn publish_context_inner(
+    conn: &Connection,
+    home: &Path,
+    env_fn: impl Fn(&str) -> Option<OsString>,
+) -> Result<ContextPublishOutcome, String> {
     let dir = agent_stack_dir_with_env(home, &env_fn);
     let forced = env_fn("TRAKA_PUBLISH_CONTEXT").is_some_and(|v| v == OsStr::new("1"));
     if !dir.is_dir() && !forced {
-        return Ok(false);
+        return Ok(ContextPublishOutcome::Disabled);
     }
     if !dir.is_dir() {
         fs::DirBuilder::new()
@@ -1284,10 +1448,26 @@ pub fn publish_context_with_env(
             .map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
 
-    let mut by_sid: HashMap<String, (u64, i64)> = HashMap::new();
+    let target = dir.join("context.json");
     let has_turns: bool = conn
         .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='turns')", [], |r| r.get(0))
         .unwrap_or(false);
+    let has_otel: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='otel_events')", [], |r| r.get(0))
+        .unwrap_or(false);
+
+    let db_key = current_db_key(conn);
+    let watermark = read_context_watermark(conn, has_turns, has_otel);
+    if let (Some(stamp), Some(wm)) = (target_file_stamp(&target), watermark) {
+        let cache = context_watermarks().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.get(&target).is_some_and(|c| {
+            c.db_key == db_key && c.watermark == wm && c.target_stamp == stamp
+        }) {
+            return Ok(ContextPublishOutcome::SkippedWatermark);
+        }
+    }
+
+    let mut by_sid: HashMap<String, (u64, i64)> = HashMap::new();
     if has_turns {
         // Scan recent turns in descending timestamp order to collect at least 64 active sessions quickly via idx_turns_ts.
         if let Ok(mut st) = conn.prepare(
@@ -1331,9 +1511,6 @@ pub fn publish_context_with_env(
         }
     }
 
-    let has_otel: bool = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='otel_events')", [], |r| r.get(0))
-        .unwrap_or(false);
     if has_otel {
         if let Ok(mut st) = conn.prepare(
             "SELECT ts_ms, harness, attrs_json FROM otel_events
@@ -1412,11 +1589,13 @@ pub fn publish_context_with_env(
     let mut bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
 
-    let target = dir.join("context.json");
     if let Ok(existing) = fs::read(&target) {
         if let Ok(prev) = serde_json::from_slice::<Value>(&existing) {
             if prev.get("sessions") == payload.get("sessions") {
-                return Ok(false);
+                if let (Some(stamp), Some(wm)) = (target_file_stamp(&target), watermark) {
+                    store_context_watermark(target, db_key, wm, stamp);
+                }
+                return Ok(ContextPublishOutcome::SkippedUnchanged);
             }
         }
     }
@@ -1437,7 +1616,10 @@ pub fn publish_context_with_env(
         let _ = fs::remove_file(&tmp);
         format!("rename {}: {e}", target.display())
     })?;
-    Ok(true)
+    if let (Some(stamp), Some(wm)) = (target_file_stamp(&target), watermark) {
+        store_context_watermark(target, db_key, wm, stamp);
+    }
+    Ok(ContextPublishOutcome::Written)
 }
 
 #[cfg(test)]
@@ -1704,6 +1886,128 @@ mod tests {
         })
         .unwrap());
         assert!(home.join(".local/state/agent-stack/context.json").is_file());
+
+        drop(conn);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn publish_context_watermark_short_circuits_and_refreshes_on_changes() {
+        let home = std::env::temp_dir().join(format!("traka-ctx-wm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let stack_dir = home.join("xdg-state/agent-stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let xdg = home.join("xdg-state");
+        let env_xdg = |k: &str| match k {
+            "XDG_STATE_HOME" => Some(xdg.as_os_str().to_os_string()),
+            _ => None,
+        };
+
+        let conn = open_db(&home.join("trace.db")).unwrap();
+
+        // Confirm watermark queries use covering indexes rather than scanning full table rows.
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(ts_ms), 0), COALESCE(MAX(rowid), 0), COUNT(*) FROM turns",
+            "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(id), 0), COUNT(*) FROM otel_events",
+        ] {
+            let plan: String = conn.query_row(sql, [], |r| r.get::<_, String>(3)).unwrap();
+            assert!(
+                plan.contains("COVERING INDEX"),
+                "expected covering index for `{sql}`, got `{plan}`"
+            );
+        }
+
+        conn.execute(
+            "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
+             cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est)
+             VALUES ('claude:sess-a', 0, 'claude', 1700000001000, 100, 0, 0, 0, 10, 0, 12000)",
+            [],
+        )
+        .unwrap();
+
+        // First publish writes context.json.
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        let ctx_path = stack_dir.join("context.json");
+        let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+        assert_eq!(parsed["sessions"]["sess-a"]["prompt_tok_est"], 12000);
+
+        // Unchanged DB short-circuits via watermark before full scans.
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // Missing target file always bypasses the short-circuit and rewrites.
+        fs::remove_file(&ctx_path).unwrap();
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        assert!(ctx_path.is_file());
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // New turn refreshes context.json immediately.
+        conn.execute(
+            "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
+             cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est)
+             VALUES ('claude:sess-a', 1, 'claude', 1700000002000, 200, 0, 0, 0, 20, 0, 25000)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+        assert_eq!(parsed["sessions"]["sess-a"]["prompt_tok_est"], 25000);
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // New session-bearing otel event refreshes context.json immediately.
+        conn.execute(
+            "INSERT INTO otel_events (ts_ms, harness, kind, name, attrs_json)
+             VALUES (1700000003000, 'claude', 'log', 'claude_code.api_request',
+             '{\"session.id\":\"d1a04e82-d296-4739-92fd-2bdb21fa8617\",\"input_tokens\":30000,\"cache_read_tokens\":3000}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::Written
+        );
+        let parsed: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed["sessions"]["d1a04e82-d296-4739-92fd-2bdb21fa8617"]["prompt_tok_est"],
+            33000
+        );
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
+
+        // Non-session otel event advances the cached watermark without rewriting, then next tick short-circuits.
+        conn.execute(
+            "INSERT INTO otel_events (ts_ms, harness, kind, name, attrs_json)
+             VALUES (1700000004000, 'codex', 'metric', 'codex.turn.duration_ms', '{\"count\":1}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedUnchanged
+        );
+        assert_eq!(
+            publish_context_inner(&conn, &home, env_xdg).unwrap(),
+            ContextPublishOutcome::SkippedWatermark
+        );
 
         drop(conn);
         fs::remove_dir_all(&home).unwrap();
