@@ -200,6 +200,86 @@ struct TargetArg {
     path: Option<String>,
 }
 
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_str(b: &[u8], start: usize) -> Option<(&[u8], usize, bool)> {
+    let mut i = start;
+    let mut escaped = false;
+    while let Some(rel) = memchr::memchr2(b'"', b'\\', &b[i..]) {
+        let pos = i + rel;
+        if b[pos] == b'\\' {
+            escaped = true;
+            if pos + 1 >= b.len() {
+                return None;
+            }
+            i = pos + 2;
+        } else {
+            return Some((&b[start..pos], pos + 1, escaped));
+        }
+    }
+    None
+}
+
+/// Extracts the unescaped top-level `"type"` string value of a JSON object without parsing nested payloads.
+fn top_level_type(line: &[u8]) -> Option<&str> {
+    let mut i = skip_ws(line, 0);
+    if line.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    let mut expect_key = true;
+    while i < line.len() {
+        match line[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'"' if depth == 1 && expect_key => {
+                let (key, next, escaped) = scan_json_str(line, i + 1)?;
+                i = skip_ws(line, next);
+                if line.get(i) != Some(&b':') {
+                    return None;
+                }
+                i = skip_ws(line, i + 1);
+                expect_key = false;
+                if !escaped && key == b"type" {
+                    if line.get(i) == Some(&b'"') {
+                        let (val, _, val_escaped) = scan_json_str(line, i + 1)?;
+                        if !val_escaped {
+                            return std::str::from_utf8(val).ok();
+                        }
+                    }
+                    return None;
+                }
+            }
+            b'"' => {
+                let (_, next, _) = scan_json_str(line, i + 1)?;
+                i = next;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            b',' if depth == 1 => {
+                expect_key = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 pub fn parse_file(path: &Path) -> Result<SessionData, String> {
     let (id, is_subagent, parent_id) = session_identity(path);
     let mut data = SessionData { id, harness: "claude".into(), is_subagent, parent_id, ..Default::default() };
@@ -207,12 +287,6 @@ pub fn parse_file(path: &Path) -> Result<SessionData, String> {
     let mut reader = BufReader::with_capacity(256 * 1024, f);
 
     let f_usage = Finder::new(br#""usage""#);
-    let f_blob = Finder::new(br#""api-request-blob""#);
-    let f_snap = Finder::new(br#""file-history-snapshot""#);
-    let f_attach = Finder::new(br#""attachment""#);
-    let f_queue = Finder::new(br#""queue-operation""#);
-    let f_progress = Finder::new(br#""progress""#);
-    let f_dataflow = Finder::new(br#""data-flow-records""#);
 
     let mut cur_shape: Option<String> = None;
     let mut cur_ttl: Option<String> = None;
@@ -232,13 +306,17 @@ pub fn parse_file(path: &Path) -> Result<SessionData, String> {
             continue;
         }
         // Keep `api-request-shape` and `cost-state`; skip heavy non-telemetry payloads unless carrying usage.
-        if f_usage.find(line).is_none()
-            && (f_blob.find(line).is_some()
-                || f_snap.find(line).is_some()
-                || f_attach.find(line).is_some()
-                || f_queue.find(line).is_some()
-                || f_progress.find(line).is_some()
-                || f_dataflow.find(line).is_some())
+        if matches!(
+            top_level_type(line),
+            Some(
+                "api-request-blob"
+                    | "file-history-snapshot"
+                    | "attachment"
+                    | "queue-operation"
+                    | "progress"
+                    | "data-flow-records"
+            )
+        ) && f_usage.find(line).is_none()
         {
             continue;
         }
@@ -265,7 +343,7 @@ pub fn parse_file(path: &Path) -> Result<SessionData, String> {
                     let mcp_tools_count = names.iter().filter(|n| n.starts_with("mcp__")).count();
                     let mut tool_names = names.join(",");
                     if tool_names.len() > 500 {
-                        tool_names.truncate(500);
+                        tool_names.truncate(tool_names.floor_char_boundary(500));
                     }
                     data.shapes.push(ShapeRow {
                         shape_hash: hash,
@@ -571,6 +649,80 @@ mod tests {
         assert_eq!(s.turns[0].skill.as_deref(), Some("demo"));
         assert_eq!(s.turns[0].cache_ttl.as_deref(), Some("1h"));
         assert_eq!(s.turns[0].cache_breakpoints, Some(1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn utf8_tool_name_truncation_and_top_level_type_fast_filter() {
+        let dir = std::env::temp_dir().join(format!("traka-claude-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sess.jsonl");
+
+        // 167 * 3 bytes = 501 bytes; byte index 500 falls inside the 167th 3-byte UTF-8 character.
+        let utf8_tool = "工".repeat(167);
+        assert_eq!(utf8_tool.len(), 501);
+        assert!(!utf8_tool.is_char_boundary(500));
+
+        let shape_line = serde_json::json!({
+            "type": "api-request-shape",
+            "timestamp": "2026-11-20T10:00:00Z",
+            "shapeHash": "utf8-shape",
+            "shape": {
+                "system": "sys",
+                "tools": [{ "name": utf8_tool }]
+            }
+        })
+        .to_string();
+
+        // User prompts & nested objects containing "progress", "attachment", and {"type":"progress"}
+        let user_prompt_1 = serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-11-20T10:00:01Z",
+            "message": {
+                "role": "user",
+                "content": "why does {\"type\":\"progress\",\"attachment\":\"a.png\"} stall progress?"
+            }
+        })
+        .to_string();
+        let user_prompt_2 = serde_json::json!({
+            "cwd": "/w/app",
+            "toolUseResult": { "type": "progress", "kind": "attachment" },
+            "type": "user",
+            "timestamp": "2026-11-20T10:00:02Z",
+            "message": {
+                "role": "user",
+                "content": "check api-request-blob and file-history-snapshot handling"
+            }
+        })
+        .to_string();
+        // Actual non-telemetry records that SHOULD be skipped
+        let real_progress = r#"{"type":"progress","timestamp":"2026-11-20T10:00:03Z","message":{"role":"user","content":"ignored"}}"#;
+        let real_snapshot = r#"{ "type" : "file-history-snapshot" , "snapshot": {"message":{"role":"user","content":"ignored"}} }"#;
+
+        fs::write(
+            &path,
+            [
+                shape_line.as_str(),
+                user_prompt_1.as_str(),
+                user_prompt_2.as_str(),
+                real_progress,
+                real_snapshot,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let mut s = parse_file(&path).unwrap();
+        finalize_session(&mut s);
+
+        assert_eq!(s.shapes.len(), 1);
+        assert_eq!(s.shapes[0].tool_names.len(), 498);
+        assert_eq!(s.shapes[0].tool_names, "工".repeat(166));
+        assert_eq!(s.prompts, 2);
+        assert_eq!(s.prompt_rows.len(), 2);
+        assert_eq!(s.project.as_deref(), Some("/w/app"));
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

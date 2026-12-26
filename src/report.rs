@@ -98,8 +98,19 @@ pub(crate) fn open_ro(db: &Path) -> Result<Connection, String> {
     if !db.is_file() {
         return Err(format!("DB not found at {} — run `traka sync` first", db.display()));
     }
-    Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("open {}: {e}", db.display()))
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("open {}: {e}", db.display()))?;
+    let _ = conn.pragma_update(None, "mmap_size", 3_000_000_000_i64);
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    Ok(conn)
+}
+
+fn shorten_sid(sid: &str) -> String {
+    if sid.len() > 26 {
+        format!("{}…", &sid[..sid.floor_char_boundary(25)])
+    } else {
+        sid.to_owned()
+    }
 }
 
 fn print_harness_summary(conn: &Connection, cutoff_ms: i64, h: Option<&str>) -> Result<(), String> {
@@ -431,7 +442,7 @@ fn print_worst_sessions(conn: &Connection, cutoff_ms: i64, h: Option<&str>) -> R
             let sid: String = r.get(1)?;
             let proj: String = r.get(2)?;
             let short_proj = proj.rsplit('/').next().unwrap_or(&proj).to_string();
-            let short_id = if sid.len() > 26 { format!("{}…", &sid[..25]) } else { sid };
+            let short_id = shorten_sid(&sid);
             Ok(vec![
                 r.get::<_, String>(0)?,
                 short_id,
@@ -703,5 +714,46 @@ mod tests {
         drop(ro);
         drop(conn);
         std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn non_ascii_sid_over_25_bytes_and_ro_mmap_do_not_panic() {
+        // 2-byte, 3-byte, and 4-byte UTF-8 sequences all straddling byte index 25
+        for sid in [
+            format!("claude:a{}", "é".repeat(10)),
+            format!("claude:a{}", "工".repeat(7)),
+            format!("claude:{}", "🔧".repeat(5)),
+        ] {
+            assert!(sid.len() > 26);
+            assert!(!sid.is_char_boundary(25));
+            let short = shorten_sid(&sid);
+            assert!(short.ends_with('…'));
+        }
+
+        let db = std::env::temp_dir().join(format!("traka-report-utf8-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let conn = crate::db::open_db(&db).unwrap();
+        let utf8_sid = format!("claude:a{}", "工".repeat(7));
+        conn.execute(
+            "INSERT INTO sessions (id, harness, project) VALUES (?1, 'claude', '/w/proj')",
+            [&utf8_sid],
+        )
+        .unwrap();
+        for seq in 0..4 {
+            conn.execute(
+                "INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok,
+                 cache_write_5m_tok, cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est, cache_hit_pct, bust_reason)
+                 VALUES (?1, ?2, 'claude', 100, 50, 10, 0, 0, 5, 0, 60, 16.6, 'ttl_gap')",
+                rusqlite::params![utf8_sid, seq],
+            )
+            .unwrap();
+        }
+        let ro = open_ro(&db).unwrap();
+        let mmap: i64 = ro.pragma_query_value(None, "mmap_size", |r| r.get(0)).unwrap_or(0);
+        assert!(mmap >= 0);
+        print_worst_sessions(&ro, 0, None).unwrap();
+        drop(ro);
+        drop(conn);
+        let _ = std::fs::remove_file(&db);
     }
 }

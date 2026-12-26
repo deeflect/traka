@@ -66,7 +66,7 @@ fn period(
         format!("SELECT COUNT(*) delegations, {NOT_COMPLETED} delegation_non_completed_pct,
             {MEDIAN} delegation_median_ms, {P95} delegation_p95_ms FROM (
                 SELECT status,duration_ms, ROW_NUMBER() OVER (ORDER BY duration_ms NULLS LAST) rn,
-                    COUNT(duration_ms) OVER () n FROM t3_events WHERE {TIME} AND {HARNESS} AND {FINISHED})"),
+                    COUNT(duration_ms) OVER () n FROM temp.delegation_events WHERE {TIME} AND {HARNESS})"),
     ] {
         let rows = query_rows(conn, &sql, params![start, end, harness])?;
         if let Some(Value::Object(row)) = rows.into_iter().next() { out.extend(row); }
@@ -100,7 +100,11 @@ fn stats(conn: &Connection, now: i64, days: u32, harness: Option<&str>) -> Resul
     let span = i64::from(days) * DAY;
     let start = now - span;
     // Scan each large table once. Keep counts so ratios stay weighted across harnesses.
-    conn.execute_batch("DROP TABLE IF EXISTS temp.turn_totals; DROP TABLE IF EXISTS temp.tool_totals;")?;
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp.turn_totals;
+         DROP TABLE IF EXISTS temp.tool_totals;
+         DROP TABLE IF EXISTS temp.delegation_events;",
+    )?;
     let bounds = params![start - span, start, now];
     conn.execute("CREATE TEMP TABLE turn_totals AS
         SELECT harness,MIN(ts_ms) ts_ms,COUNT(*) n,SUM(input_tok) input_tok,
@@ -111,6 +115,14 @@ fn stats(conn: &Connection, now: i64, days: u32, harness: Option<&str>) -> Resul
     conn.execute("CREATE TEMP TABLE tool_totals AS
         SELECT harness,MIN(ts_ms) ts_ms,COUNT(*) n,SUM(is_error) errors
         FROM tool_calls WHERE ts_ms BETWEEN ?1 AND ?3 GROUP BY harness,ts_ms>=?2",bounds)?;
+    conn.execute(
+        &format!(
+            "CREATE TEMP TABLE delegation_events AS
+             SELECT ts_ms, harness, status, duration_ms
+             FROM t3_events WHERE {FINISHED} AND ts_ms BETWEEN ?1 AND ?2 AND {HARNESS}"
+        ),
+        params![start - span, now, harness],
+    )?;
     let total = comparison(conn, start, now, span, harness)?;
     let mut harnesses = Map::new();
     for h in ["claude", "codex", "agy"] {
@@ -169,9 +181,14 @@ fn friction(
             FROM ranked GROUP BY harness,model ORDER BY delegations DESC,harness,model")),
         ("permissions", format!("SELECT harness,tool_name,COUNT(*) requests FROM live_events WHERE {TIME} AND {HARNESS}
             AND event LIKE '%permission%' GROUP BY harness,tool_name ORDER BY requests DESC,harness,tool_name")),
-        ("slow_live_events", format!("SELECT ts_ms,harness,session_id,event,tool_name,duration_ms,wait_ms,
-            MAX(IFNULL(duration_ms,0),IFNULL(wait_ms,0)) elapsed_ms FROM live_events WHERE {TIME} AND {HARNESS}
-            AND elapsed_ms>0 ORDER BY elapsed_ms DESC,ts_ms DESC,id DESC")),
+        ("slow_live_events", format!("WITH top AS (
+            SELECT id, MAX(IFNULL(duration_ms,0),IFNULL(wait_ms,0)) elapsed_ms
+            FROM live_events WHERE {TIME} AND {HARNESS}
+              AND MAX(IFNULL(duration_ms,0),IFNULL(wait_ms,0))>0
+            ORDER BY elapsed_ms DESC,ts_ms DESC,id DESC LIMIT ?4)
+            SELECT l.ts_ms,l.harness,l.session_id,l.event,l.tool_name,l.duration_ms,l.wait_ms,top.elapsed_ms
+            FROM top JOIN live_events l USING(id)
+            ORDER BY top.elapsed_ms DESC,l.ts_ms DESC,l.id DESC")),
     ] {
         let rows = query_rows(conn, &format!("{sql} LIMIT ?4"), params![start, now + 1, harness, limit])?;
         sections.insert(name.into(), json!(rows));
@@ -393,5 +410,42 @@ mod tests {
         assert_eq!(f["permissions"][0]["requests"], 1);
         assert_eq!(f["slow_live_events"][0]["elapsed_ms"], 200);
         assert_eq!(f["slow_live_events"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stats_preaggregates_delegations_once_across_all_harnesses_and_windows() {
+        let db = crate::db::open_db(Path::new(":memory:")).unwrap();
+        db.execute_batch(
+            "INSERT INTO t3_events(ts_ms,event,harness,status,duration_ms) VALUES
+             (1000,'mcp.delegated_task.finished','claude','completed',100),
+             (2000,'mcp.delegated_task.finished','codex','failed',300),
+             (86400000,'mcp.delegated_task.finished','claude','completed',200),
+             (86400500,'mcp.delegated_task.finished','codex','completed',400),
+             (86401000,'mcp.delegated_task.finished','agy','cancelled',600),
+             (86401500,'mcp.delegated_task.finished','grok','completed',800),
+             (86402000,'provider.turn.trace','agy','completed',9999);",
+        )
+        .unwrap();
+
+        let res = stats(&db, 2 * DAY, 1, None).unwrap();
+        assert_eq!(res["total"]["current"]["delegations"], 4);
+        assert_eq!(res["total"]["prior"]["delegations"], 2);
+        assert_eq!(res["total"]["delta"]["delegations"], 2);
+        assert_eq!(res["total"]["current"]["delegation_median_ms"], 500.0);
+        assert_eq!(res["harnesses"]["claude"]["current"]["delegations"], 1);
+        assert_eq!(res["harnesses"]["claude"]["prior"]["delegations"], 1);
+        assert_eq!(res["harnesses"]["codex"]["current"]["delegations"], 1);
+        assert_eq!(res["harnesses"]["agy"]["current"]["delegations"], 1);
+        assert_eq!(res["harnesses"]["agy"]["prior"]["delegations"], 0);
+
+        // Prove comparison() reads exclusively from temp.delegation_events rather than re-scanning t3_events.
+        let cached_rows: i64 = db
+            .query_row("SELECT COUNT(*) FROM temp.delegation_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cached_rows, 6);
+        db.execute("DELETE FROM t3_events", []).unwrap();
+        let after_clear = comparison(&db, DAY, 2 * DAY, DAY, None).unwrap();
+        assert_eq!(after_clear["current"]["delegations"], 4);
+        assert_eq!(after_clear["prior"]["delegations"], 2);
     }
 }
