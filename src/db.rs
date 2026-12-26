@@ -334,7 +334,8 @@ const LIVE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS live_events (
 const LIVE_INDEXES: &str = "CREATE INDEX IF NOT EXISTS idx_live_events_ts ON live_events(harness, ts_ms);
     CREATE INDEX IF NOT EXISTS idx_live_events_session_ts ON live_events(harness, session_id, event, ts_ms);
     CREATE INDEX IF NOT EXISTS idx_live_permissions ON live_events(event, ts_ms)
-        WHERE event='permission-request' OR wait_ms IS NOT NULL;";
+        WHERE event='permission-request' OR wait_ms IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_live_events_ts_cov ON live_events(ts_ms, harness, event, tool_name, duration_ms, wait_ms);";
 
 pub fn tighten_db_perms(path: &Path) {
     let ensure_mode = |p: &Path, target: u32| {
@@ -370,7 +371,10 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
     conn.busy_timeout(std::time::Duration::from_millis(15000)).map_err(|e| e.to_string())?;
     if !new_db {
         let ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
-        if ver >= SCHEMA_VERSION && has_read_path(&conn).unwrap_or(false) {
+        if ver >= SCHEMA_VERSION
+            && has_read_path(&conn).unwrap_or(false)
+            && has_perf_indexes(&conn).unwrap_or(false)
+        {
             conn.execute_batch(
                 "PRAGMA synchronous=NORMAL;
                  PRAGMA temp_store=MEMORY;
@@ -424,6 +428,19 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
 
 pub fn has_read_path(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_calls') WHERE name='read_path')", [], |r| r.get(0))
+}
+
+fn has_perf_indexes(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) = 4 FROM sqlite_schema WHERE type='index' AND name IN (
+            'idx_tools_ts_harness_err',
+            'idx_live_events_ts_cov',
+            'idx_files_indexed_at',
+            'idx_t3_prunable_ts'
+        )",
+        [],
+        |r| r.get(0),
+    )
 }
 
 fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -648,9 +665,12 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              output_tok INTEGER,
              payload_json TEXT
          );
+         CREATE INDEX IF NOT EXISTS idx_files_indexed_at ON files(indexed_at);
          CREATE INDEX IF NOT EXISTS idx_t3_events_ts ON t3_events(event, ts_ms);
          CREATE INDEX IF NOT EXISTS idx_t3_session ON t3_events(harness, session_id, ts_ms)
              WHERE event IN ('provider.turn.trace', 'provider.tool.trace');
+         CREATE INDEX IF NOT EXISTS idx_t3_prunable_ts ON t3_events(ts_ms)
+             WHERE event NOT IN ('provider.turn.trace', 'provider.tool.trace');
          CREATE INDEX IF NOT EXISTS idx_t3_events_harness ON t3_events(harness, ts_ms);
          CREATE INDEX IF NOT EXISTS idx_turns_harness_ts ON turns(harness, ts_ms);
          CREATE INDEX IF NOT EXISTS idx_turns_bust ON turns(harness, bust_reason);
@@ -664,6 +684,7 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_proxy_traces_ts ON proxy_traces(ts_ms);
          CREATE INDEX IF NOT EXISTS idx_errors_harness_ts ON harness_errors(harness, ts_ms);
          CREATE INDEX IF NOT EXISTS idx_tools_ts ON tool_calls(ts_ms);
+         CREATE INDEX IF NOT EXISTS idx_tools_ts_harness_err ON tool_calls(ts_ms, harness, is_error);
          CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts_ms);
          CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_ms);
          CREATE INDEX IF NOT EXISTS idx_compactions_session ON compactions(session_id);
@@ -1460,6 +1481,115 @@ mod tests {
             assert!(plan.iter().any(|p| p.starts_with("SEARCH")), "{sql}: {plan:?}");
         }
         drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn covering_and_partial_indexes_eliminate_scans_and_migrate_v4_dbs() {
+        let dir = std::env::temp_dir().join(format!("traka-cov-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("trace.db");
+        let conn = open_db(&db_path).unwrap();
+
+        let eqp = |c: &Connection, sql: &str| -> Vec<String> {
+            c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+
+        // 1. tool_totals covering index in stats.rs
+        let plan_tools = eqp(
+            &conn,
+            "SELECT harness,MIN(ts_ms) ts_ms,COUNT(*) n,SUM(is_error) errors
+             FROM tool_calls WHERE ts_ms BETWEEN 100 AND 300 GROUP BY harness,ts_ms>=200",
+        );
+        assert!(
+            plan_tools.iter().any(|p| p.contains("SEARCH tool_calls USING COVERING INDEX idx_tools_ts_harness_err")),
+            "tool_totals EQP: {plan_tools:?}"
+        );
+        assert!(!plan_tools.iter().any(|p| p.contains("SCAN tool_calls")), "tool_totals EQP: {plan_tools:?}");
+
+        // 2. friction permissions & slow_live_events covering index (zero SCAN live_events)
+        for harness_clause in ["(NULL IS NULL OR harness = NULL)", "('agy' IS NULL OR harness = 'agy')"] {
+            let plan_perm = eqp(
+                &conn,
+                &format!(
+                    "SELECT harness,tool_name,COUNT(*) requests FROM live_events
+                     WHERE ts_ms >= 100 AND ts_ms < 200 AND {harness_clause}
+                       AND event LIKE '%permission%'
+                     GROUP BY harness,tool_name ORDER BY requests DESC,harness,tool_name LIMIT 10"
+                ),
+            );
+            assert!(
+                plan_perm.iter().any(|p| p.contains("SEARCH live_events USING COVERING INDEX idx_live_events_ts_cov")),
+                "permissions EQP: {plan_perm:?}"
+            );
+            assert!(!plan_perm.iter().any(|p| p.contains("SCAN live_events")), "permissions EQP: {plan_perm:?}");
+
+            let plan_slow = eqp(
+                &conn,
+                &format!(
+                    "WITH top AS (
+                        SELECT id, MAX(IFNULL(duration_ms,0),IFNULL(wait_ms,0)) elapsed_ms
+                        FROM live_events WHERE ts_ms >= 100 AND ts_ms < 200 AND {harness_clause}
+                          AND MAX(IFNULL(duration_ms,0),IFNULL(wait_ms,0))>0
+                        ORDER BY elapsed_ms DESC,ts_ms DESC,id DESC LIMIT 10)
+                     SELECT l.ts_ms,l.harness,l.session_id,l.event,l.tool_name,l.duration_ms,l.wait_ms,top.elapsed_ms
+                     FROM top JOIN live_events l USING(id)
+                     ORDER BY top.elapsed_ms DESC,l.ts_ms DESC,l.id DESC LIMIT 10"
+                ),
+            );
+            assert!(
+                plan_slow.iter().any(|p| p.contains("SEARCH live_events USING COVERING INDEX idx_live_events_ts_cov")),
+                "slow_live_events EQP: {plan_slow:?}"
+            );
+            assert!(
+                !plan_slow.iter().any(|p| p.contains("SCAN live_events") || p.contains("SCAN l")),
+                "slow_live_events EQP: {plan_slow:?}"
+            );
+        }
+
+        // 3. doctor.rs O(1) MAX(indexed_at)
+        let plan_files = eqp(&conn, "SELECT MAX(indexed_at) FROM files");
+        assert!(
+            plan_files.iter().any(|p| p.contains("SEARCH files USING COVERING INDEX idx_files_indexed_at")),
+            "files MAX(indexed_at) EQP: {plan_files:?}"
+        );
+
+        // 4. t3::prune O(1) partial index seek (zero SCAN t3_events)
+        for prune_sql in [
+            "SELECT EXISTS(SELECT 1 FROM t3_events WHERE ts_ms < 1000
+               AND event NOT IN ('provider.turn.trace', 'provider.tool.trace') LIMIT 1)",
+            "DELETE FROM t3_events WHERE id IN (
+               SELECT id FROM t3_events WHERE ts_ms < 1000
+                 AND event NOT IN ('provider.turn.trace', 'provider.tool.trace')
+               LIMIT 5000)",
+        ] {
+            let plan_t3 = eqp(&conn, prune_sql);
+            assert!(
+                plan_t3.iter().any(|p| p.contains("SEARCH t3_events USING") && p.contains("idx_t3_prunable_ts (ts_ms<?)")),
+                "{prune_sql} EQP: {plan_t3:?}"
+            );
+            assert!(!plan_t3.iter().any(|p| p.contains("SCAN t3_events")), "{prune_sql} EQP: {plan_t3:?}");
+        }
+
+        // 5. Existing v4 DB missing the new indexes rebuilds them on open_db
+        conn.execute_batch(
+            "DROP INDEX idx_tools_ts_harness_err;
+             DROP INDEX idx_live_events_ts_cov;
+             DROP INDEX idx_files_indexed_at;
+             DROP INDEX idx_t3_prunable_ts;",
+        )
+        .unwrap();
+        assert!(!has_perf_indexes(&conn).unwrap());
+        drop(conn);
+
+        let migrated = open_db(&db_path).unwrap();
+        assert!(has_perf_indexes(&migrated).unwrap());
+        drop(migrated);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

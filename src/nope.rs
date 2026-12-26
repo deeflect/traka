@@ -154,31 +154,41 @@ fn ingest_file(
         }
     }
 
-    let cur_head = head_hash(&mut file, size)?;
     file.seek(SeekFrom::Start(start))?;
 
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut added = 0;
-    let mut reader = BufReader::new((&mut file).take(size - start));
-    let mut raw = Vec::new();
     let mut committed = start;
-    loop {
-        raw.clear();
-        let n = reader.read_until(b'\n', &mut raw)?;
-        if n == 0 {
-            break;
-        }
-        let ended_nl = raw.ends_with(b"\n");
-        let slice = raw.strip_suffix(b"\n").unwrap_or(&raw);
-        if let Ok(line) = std::str::from_utf8(slice) {
-            added += insert(&tx, line.trim_end_matches('\r'))?;
-        }
-        if ended_nl {
+    {
+        let mut reader = BufReader::new((&mut file).take(size - start));
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let n = reader.read_until(b'\n', &mut raw)?;
+            if n == 0 {
+                break;
+            }
+            let ended_nl = raw.ends_with(b"\n");
+            if !ended_nl {
+                break;
+            }
+            let slice = raw.strip_suffix(b"\n").unwrap_or(&raw);
+            if let Ok(line) = std::str::from_utf8(slice) {
+                added += insert(&tx, line.trim_end_matches('\r'))?;
+            }
             committed += n as u64;
         }
     }
+    let cur_head = head_hash(&mut file, committed)?;
     let stored_mtime = if committed == size { mtime } else { -1 };
     let sid_tag = format!("{cur_ino}:{cur_head}");
+    if added == 0
+        && mark
+            .as_ref()
+            .is_some_and(|(s, m, o)| s == &sid_tag && *m == stored_mtime && *o == committed)
+    {
+        return Ok(0);
+    }
     tx.execute(
         "INSERT OR REPLACE INTO files (path,harness,session_id,mtime_ms,size_bytes,indexed_at)
         VALUES (?1,'nope',?2,?3,?4,?5)",
@@ -372,6 +382,62 @@ mod tests {
         assert_eq!(ingest(&mut db, &home, false).unwrap(), (1, 0));
         let cnt: i64 = db.query_row("SELECT COUNT(*) FROM guard_decisions", [], |r| r.get(0)).unwrap();
         assert_eq!(cnt, 2);
+
+        drop(db);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn torn_trailing_tsv_line_without_newline_waits_until_completed() {
+        use std::io::Write;
+        let home = std::env::temp_dir().join(format!("traka-nope-torn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let state = home.join(".nope/state");
+        fs::create_dir_all(&state).unwrap();
+        let log = state.join("compactions.log");
+        let mut db = crate::db::open_db(&home.join("trace.db")).unwrap();
+
+        // 1. Single mid-write TSV line (already 4 valid columns, missing trailing \n)
+        fs::write(&log, b"2026-12-11T10:18:11\t/project\tauto\t18").unwrap();
+        assert_eq!(ingest(&mut db, &home, false).unwrap(), (0, 0));
+        let count = |db: &Connection| -> i64 {
+            db.query_row("SELECT COUNT(*) FROM guard_compactions", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&db), 0);
+
+        // Writer completes the first line and starts a second torn line without \n
+        let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(b"301\tsess1\n2026-12-11T10:19:00\t/project\tmanual\t42").unwrap();
+        drop(f);
+
+        assert_eq!(ingest(&mut db, &home, false).unwrap(), (0, 1));
+        assert_eq!(count(&db), 1);
+        let first: (i64, Option<String>) = db
+            .query_row(
+                "SELECT pre_bytes, session_id FROM guard_compactions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(first, (18301, Some("sess1".into())));
+
+        // Writer completes the second line
+        let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(b"00\tsess2\n").unwrap();
+        drop(f);
+
+        assert_eq!(ingest(&mut db, &home, false).unwrap(), (0, 1));
+        assert_eq!(ingest(&mut db, &home, false).unwrap(), (0, 0));
+        assert_eq!(count(&db), 2);
+        let second: (i64, Option<String>) = db
+            .query_row(
+                "SELECT pre_bytes, session_id FROM guard_compactions WHERE trigger='manual'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(second, (4200, Some("sess2".into())));
 
         drop(db);
         fs::remove_dir_all(&home).unwrap();
