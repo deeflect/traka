@@ -148,6 +148,16 @@ fn report(c: &Connection, since: i64, opts: &Options) -> rusqlite::Result<Value>
       CREATE INDEX usage_run ON usage(run);
       CREATE TEMP TABLE proofs AS SELECT session_id,ts_ms,id,reason FROM guard_decisions WHERE hook='verification-stop';
       CREATE INDEX proof_sid ON proofs(session_id,ts_ms);
+      CREATE TEMP TABLE checks AS
+        SELECT t.id, g.outcome,
+            row_number() OVER (PARTITION BY t.id ORDER BY g.ts_ms DESC,g.id DESC) AS latest,
+            max(g.outcome='fail') OVER (PARTITION BY t.id) AS had_failure
+        FROM tasks t JOIN guard_decisions g ON g.session_id=t.sid AND g.ts_ms BETWEEN t.start AND t.finish
+        WHERE g.hook='verify' AND (
+            (g.outcome='allow' AND g.reason IN ('successful-check','runner-successful-check')) OR
+            (g.outcome='fail' AND g.reason IN ('no-successful-check','focused-test-failed')) OR
+            (g.outcome='unknown' AND g.reason='terminated'));
+      CREATE INDEX checks_by_task ON checks(id,latest);
       CREATE TEMP TABLE results AS WITH RECURSIVE tree(root,id) AS (
           SELECT id,id FROM tasks WHERE completed AND (NOT EXISTS (SELECT 1 FROM edges WHERE edges.id=tasks.id)
               OR EXISTS(SELECT 1 FROM task_ratings WHERE run_id=tasks.id))
@@ -156,9 +166,14 @@ fn report(c: &Connection, since: i64, opts: &Options) -> rusqlite::Result<Value>
           CASE WHEN count(*)=count(u.fresh) AND min(u.turns=u.complete)=1 THEN sum(u.fresh) END fresh
           FROM tree LEFT JOIN usage u ON u.run=tree.id GROUP BY root)
       SELECT t.id,t.model,t.start,t.finish-t.start elapsed_ms,children,fresh,r.rating,r.trial,
+          CASE WHEN ck.outcome='fail' THEN 'failed'
+               WHEN ck.outcome='unknown' THEN 'stopped'
+               WHEN ck.had_failure THEN 'recovered'
+               WHEN ck.outcome='allow' THEN 'clean' END check_result,
           (SELECT reason FROM proofs g WHERE g.session_id=t.sid
            AND g.ts_ms BETWEEN t.start AND t.finish ORDER BY g.ts_ms DESC,g.id DESC LIMIT 1) evidence
-          FROM costs JOIN tasks t ON t.id=costs.root LEFT JOIN task_ratings r ON r.run_id=t.id;")?;
+          FROM costs JOIN tasks t ON t.id=costs.root
+          LEFT JOIN checks ck ON ck.id=t.id AND ck.latest=1 LEFT JOIN task_ratings r ON r.run_id=t.id;")?;
     let summary=query_rows(c,"WITH ranked AS (SELECT *,
         row_number() OVER (PARTITION BY model,trial ORDER BY fresh NULLS LAST) fr,
         count(fresh) OVER (PARTITION BY model,trial) nf,
@@ -166,6 +181,13 @@ fn report(c: &Connection, since: i64, opts: &Options) -> rusqlite::Result<Value>
         count(elapsed_ms) OVER (PARTITION BY model,trial) ne
         FROM results)
         SELECT model,trial,count(*) runs,count(rating) reviewed,count(fresh) metered,
+        count(*) FILTER (WHERE check_result='clean') clean_checks,
+        count(*) FILTER (WHERE check_result='recovered') recovered_checks,
+        count(*) FILTER (WHERE check_result='failed') failed_checks,
+        count(*) FILTER (WHERE check_result='stopped') stopped_checks,
+        count(*) FILTER (WHERE check_result IS NULL) unobserved_checks,
+        round(avg(fresh) FILTER (WHERE check_result IN ('clean','recovered')),0) avg_fresh_passing,
+        count(fresh) FILTER (WHERE check_result IN ('clean','recovered')) metered_passing,
         round(100.0*avg(rating='first-pass'),1) first_pass_pct,
         round(100.0*avg(rating='reworked'),1) rework_pct,
         count(evidence) observed_stops,round(100.0*avg(evidence='tested-tree'),1) tested_pct,
@@ -178,7 +200,7 @@ fn report(c: &Connection, since: i64, opts: &Options) -> rusqlite::Result<Value>
         FROM ranked GROUP BY model,trial ORDER BY runs DESC,model,trial",[])?;
     let recent = query_rows(
         c,
-        "SELECT id,datetime(start/1000,'unixepoch','localtime') started,model,trial,rating,elapsed_ms,children,fresh,evidence FROM results
+        "SELECT id,datetime(start/1000,'unixepoch','localtime') started,model,trial,rating,elapsed_ms,children,fresh,evidence,check_result FROM results
         WHERE ?1 IS NULL OR id=?1 ORDER BY start DESC LIMIT ?2",
         params![opts.run, if opts.run.is_some() { 1 } else { opts.recent }],
     )?;
@@ -199,7 +221,12 @@ mod tests {
             INSERT INTO links VALUES ('a','other',2,8);
             INSERT INTO attempts VALUES ('ta','a'),('tb','b'),('tc','c'),('tc2','c');
             INSERT INTO guard_decisions(ts_ms,client,hook,outcome,reason,session_id,dedupe_key)
-            VALUES(9,'codex','verification-stop','allow','tested-tree','hash','unique');
+            VALUES(9,'codex','verification-stop','allow','tested-tree','hash','unique'),
+            (4,'codex','verify','fail','focused-test-failed','hash','first'),
+            (6,'codex','verify','allow','runner-successful-check','hash','second'),
+            (7,'codex','verify','unknown','runner-no-proof','hash','ignored'),
+            (12,'codex','verify','fail','no-successful-check','hash','outside'),
+            (21,'codex','verify','unknown','terminated','hash','stopped');
             INSERT INTO t3_events(ts_ms,event,turn_id,input_tok,cache_read_tok,payload_json) VALUES
             (1,'provider.turn.trace','ta',200,110,'{"turnTokenUsage":{"usageStatus":"complete"}}'),
             (3,'provider.turn.trace','tc',41,11,'{"turnTokenUsage":{"usageStatus":"complete"}}'),
@@ -220,6 +247,11 @@ mod tests {
         let s = &r["summary"][0];
         assert_eq!(s["runs"], 2);
         assert_eq!(s["reviewed"], 1);
+        assert_eq!(s["recovered_checks"], 1);
+        assert_eq!(s["stopped_checks"], 1);
+        assert_eq!(s["failed_checks"], 0);
+        assert_eq!(s["avg_fresh_passing"], 120.0);
+        assert_eq!(r["recent"][0]["check_result"], "recovered");
         assert_eq!(s["observed_stops"], 1);
         assert_eq!(s["metered"], 1);
         assert_eq!(s["fresh_per_accepted"], 120);
