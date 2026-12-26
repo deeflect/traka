@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
@@ -42,6 +44,66 @@ fn shm_path(db: &Path) -> PathBuf {
     PathBuf::from(format!("{}-shm", db.display()))
 }
 
+fn sqlite_immutable_uri(db: &Path) -> String {
+    let raw = db.to_string_lossy();
+    let mut uri = String::with_capacity(raw.len() + 32);
+    uri.push_str("file:");
+    if raw.starts_with("//") {
+        uri.push_str("//localhost");
+    }
+    for ch in raw.chars() {
+        match ch {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3F"),
+            '#' => uri.push_str("%23"),
+            c if c.is_ascii_control() || c == ' ' => uri.push_str(&format!("%{:02X}", c as u8)),
+            c => uri.push(c),
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    uri
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let rng = SystemRandom::new();
+        for _ in 0..32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut rand_bytes = [0u8; 8];
+            rng.fill(&mut rand_bytes).map_err(|_| "system RNG failed".to_string())?;
+            let nonce = u64::from_ne_bytes(rand_bytes);
+            let cand = base.join(format!("{prefix}-{}-{seq}-{nonce:016x}", std::process::id()));
+            #[cfg(unix)]
+            let res = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&cand)
+            };
+            #[cfg(not(unix))]
+            let res = fs::create_dir(&cand);
+            match res {
+                Ok(()) => return Ok(Self(cand)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("failed to allocate exclusive temp directory".into())
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn with_db<T>(db: &Path, f: impl FnOnce(&Connection) -> T) -> Result<T, String> {
     // read_conn tolerates missing tables, so prove the file is SQLite before trusting an empty read.
     let check = |c: &Connection| -> Result<(), String> {
@@ -50,7 +112,7 @@ fn with_db<T>(db: &Path, f: impl FnOnce(&Connection) -> T) -> Result<T, String> 
             .map_err(|e| e.to_string())
     };
     if !wal_path(db).is_file() {
-        let uri = format!("file:{}?mode=ro&immutable=1", db.display());
+        let uri = sqlite_immutable_uri(db);
         let c = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
             .map_err(|e| e.to_string())?;
         check(&c)?;
@@ -65,22 +127,16 @@ fn with_db<T>(db: &Path, f: impl FnOnce(&Connection) -> T) -> Result<T, String> 
             }
         }
     }
-    let tmp = std::env::temp_dir().join(format!("traka-agy-{}-{:?}", std::process::id(), std::thread::current().id()));
-    let copy = tmp.join("c.db");
-    let out = fs::create_dir_all(&tmp)
-        .and_then(|()| fs::copy(db, &copy))
-        .and_then(|_| fs::copy(wal_path(db), wal_path(&copy)))
-        .map_err(|e| e.to_string())
-        .and_then(|_| {
-            if shm_path(db).is_file() {
-                let _ = fs::copy(shm_path(db), shm_path(&copy));
-            }
-            let c = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string())?;
-            check(&c)?;
-            Ok(f(&c))
-        });
-    let _ = fs::remove_dir_all(&tmp);
-    out
+    let tmp = TempDirGuard::new("traka-agy")?;
+    let copy = tmp.path().join("c.db");
+    fs::copy(db, &copy).map_err(|e| e.to_string())?;
+    fs::copy(wal_path(db), wal_path(&copy)).map_err(|e| e.to_string())?;
+    if shm_path(db).is_file() {
+        let _ = fs::copy(shm_path(db), shm_path(&copy));
+    }
+    let c = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.to_string())?;
+    check(&c)?;
+    Ok(f(&c))
 }
 
 #[derive(Deserialize)]
@@ -231,7 +287,7 @@ fn read_conn(c: &Connection, stem: &str) -> SessionData {
                 let d11 = bytes(g, 11).and_then(dur_ms);
                 let d12 = bytes(g, 12).and_then(dur_ms);
                 let duration_ms = match (d11, d12) {
-                    (Some(a), Some(b)) => Some(a + b),
+                    (Some(a), Some(b)) => a.checked_add(b),
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
                 };
@@ -476,13 +532,23 @@ fn varint(b: &[u8], f: u64) -> Option<u64> {
 }
 
 fn time_ms(t: &[u8]) -> Option<i64> {
-    Some(i64::try_from(varint(t, 1)?).ok()? * 1000 + varint(t, 2).map_or(0, |n| n as i64 / 1_000_000))
+    let secs = i64::try_from(varint(t, 1)?).ok()?;
+    let nanos = match varint(t, 2) {
+        Some(n) => i64::try_from(n).ok()?,
+        None => 0,
+    };
+    secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
 }
 
 fn dur_ms(t: &[u8]) -> Option<i64> {
     let s = varint(t, 1).unwrap_or(0);
     let ns = varint(t, 2).unwrap_or(0);
-    (s > 0 || ns > 0).then_some((s as i64) * 1000 + (ns as i64) / 1_000_000)
+    if s == 0 && ns == 0 {
+        return None;
+    }
+    let secs = i64::try_from(s).ok()?;
+    let nanos = i64::try_from(ns).ok()?;
+    secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
 }
 
 #[cfg(test)]
@@ -610,5 +676,123 @@ mod tests {
         let found = discover(&home);
         assert_eq!(found, vec![a, b]);
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn opens_immutable_sqlite_paths_with_uri_special_chars() {
+        let dir = TempDirGuard::new("traka-agy-uri-test").unwrap();
+        let weird_subdir = dir.path().join("dir%20with?query#frag & spaces");
+        fs::create_dir_all(&weird_subdir).unwrap();
+        let db = weird_subdir.join("conv%25?a=1#b.db");
+
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO steps VALUES (0, 14, 0, ?1, ?2)",
+            rusqlite::params![at(1_800_000_123), Vec::<u8>::new()],
+        )
+        .unwrap();
+        drop(c);
+        assert!(!wal_path(&db).exists());
+
+        let parsed = parse_file(&db).unwrap();
+        assert_eq!(parsed.prompts, 1);
+    }
+
+    #[test]
+    fn temp_dir_guard_is_exclusive_0700_and_cleans_up_on_panic_and_wal_copy() {
+        let guard = TempDirGuard::new("traka-agy-guard").unwrap();
+        let created_path = guard.path().to_path_buf();
+        assert!(created_path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&created_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        drop(guard);
+        assert!(!created_path.exists());
+
+        let mut leaked_path = PathBuf::new();
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let g = TempDirGuard::new("traka-agy-panic").unwrap();
+            leaked_path = g.path().to_path_buf();
+            fs::write(leaked_path.join("dummy.db"), b"payload").unwrap();
+            panic!("simulated panic");
+        }));
+        assert!(unwind_res.is_err());
+        assert!(!leaked_path.exists(), "TempDirGuard must clean up on panic");
+
+        // Exercise WAL-without-SHM temp copy path in with_db and prove panic cleanup too.
+        let src_dir = TempDirGuard::new("traka-agy-wal-src").unwrap();
+        let db = src_dir.path().join("walconv.db");
+        let c = Connection::open(&db).unwrap();
+        c.pragma_update(None, "journal_mode", "WAL").unwrap();
+        c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        c.execute_batch(
+            "CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO steps VALUES (0, 14, 0, ?1, ?2)",
+            rusqlite::params![at(1_800_000_555), Vec::<u8>::new()],
+        )
+        .unwrap();
+        // Copy DB and WAL into a second directory without any -shm file so with_db takes the temp-copy branch.
+        let wal_only_dir = TempDirGuard::new("traka-agy-wal-only").unwrap();
+        let wal_only_db = wal_only_dir.path().join("walconv.db");
+        fs::copy(&db, &wal_only_db).unwrap();
+        fs::copy(wal_path(&db), wal_path(&wal_only_db)).unwrap();
+        drop(c);
+        assert!(wal_path(&wal_only_db).is_file());
+        assert!(!shm_path(&wal_only_db).exists());
+
+        let parsed = parse_file(&wal_only_db).unwrap();
+        assert_eq!(parsed.prompts, 1);
+
+        let mut copied_db_parent = PathBuf::new();
+        let wal_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = with_db(&wal_only_db, |conn| {
+                let p: Option<String> = conn
+                    .query_row("PRAGMA database_list", [], |r| r.get(2))
+                    .ok();
+                if let Some(db_file) = p {
+                    if let Some(parent) = Path::new(&db_file).parent() {
+                        copied_db_parent = parent.to_path_buf();
+                    }
+                }
+                panic!("boom inside with_db callback");
+            });
+        }));
+        assert!(wal_panic.is_err());
+        assert!(!copied_db_parent.as_os_str().is_empty());
+        assert!(!copied_db_parent.exists(), "WAL temp dir must be cleaned up on panic");
+    }
+
+    #[test]
+    fn checked_time_ms_and_dur_ms_reject_overflowing_varints() {
+        assert_eq!(
+            time_ms(&[pb_int(1, 1_800_000_000), pb_int(2, 250_000_000)].concat()),
+            Some(1_800_000_000_250)
+        );
+        assert_eq!(
+            dur_ms(&[pb_int(1, 3), pb_int(2, 750_000_000)].concat()),
+            Some(3_750)
+        );
+        assert_eq!(dur_ms(&[]), None);
+
+        for huge in [u64::MAX, i64::MAX as u64, (i64::MAX / 1000) as u64 + 1] {
+            assert_eq!(time_ms(&pb_int(1, huge)), None);
+            assert_eq!(dur_ms(&pb_int(1, huge)), None);
+        }
+        assert_eq!(time_ms(&[pb_int(1, 1), pb_int(2, u64::MAX)].concat()), None);
+        assert_eq!(dur_ms(&[pb_int(1, 1), pb_int(2, u64::MAX)].concat()), None);
+        assert_eq!(
+            time_ms(&[pb_int(1, (i64::MAX / 1000) as u64), pb_int(2, 999_000_000)].concat()),
+            None
+        );
     }
 }
