@@ -1,9 +1,10 @@
 //! Encrypted prompt history: prompt cleaning, secret scrubbing, ChaCha20-Poly1305 AEAD
 //! encryption keyed via macOS Keychain, and the `traka prompts` search/pattern CLI.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -18,6 +19,7 @@ use crate::report::{fmt_tok, print_table};
 
 const KEYCHAIN_SERVICE: &str = "dev.traka";
 const KEYCHAIN_ACCOUNT: &str = "prompt-history-key";
+const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const ENC_VERSION: u8 = 1;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
@@ -35,7 +37,7 @@ impl PromptKey {
 
     /// Load existing key from macOS Keychain; never creates a new key.
     pub fn load_existing() -> Result<Self, String> {
-        match keychain_read(None)? {
+        match keychain_read(KEYCHAIN_TIMEOUT)? {
             Some(key) => Ok(key),
             None => Err("no prompt encryption key in Keychain — run `traka sync --full` first".into()),
         }
@@ -44,7 +46,7 @@ impl PromptKey {
     /// Load key from macOS Keychain, or generate and store one if not found.
     /// Fails closed on Keychain errors so an existing key is never overwritten.
     pub fn load_or_create() -> Result<Self, String> {
-        if let Some(key) = keychain_read(None)? {
+        if let Some(key) = keychain_read(KEYCHAIN_TIMEOUT)? {
             return Ok(key);
         }
         let mut raw = Zeroizing::new([0u8; 32]);
@@ -107,38 +109,142 @@ fn aad_bytes(harness: &str, session_id: &str, seq: usize) -> Vec<u8> {
     aad
 }
 
-fn keychain_service() -> String {
-    std::env::var("TRAKA_KEYCHAIN_SERVICE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| KEYCHAIN_SERVICE.to_owned())
+fn validate_keychain_service(service: &str) -> Result<&str, String> {
+    if service.is_empty() || service.len() > 255 {
+        return Err("invalid Keychain service name: must be 1..=255 ASCII chars".into());
+    }
+    if service.starts_with('-') {
+        return Err("invalid Keychain service name: must not start with '-'".into());
+    }
+    if !service
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        return Err(
+            "invalid Keychain service name: only [A-Za-z0-9._:/-] characters are allowed".into(),
+        );
+    }
+    Ok(service)
 }
 
-fn keychain_read(timeout: Option<Duration>) -> Result<Option<PromptKey>, String> {
-    let service = keychain_service();
+fn keychain_service() -> Result<String, String> {
+    match std::env::var("TRAKA_KEYCHAIN_SERVICE") {
+        Ok(val) => validate_keychain_service(&val).map(str::to_owned),
+        Err(std::env::VarError::NotPresent) => {
+            validate_keychain_service(KEYCHAIN_SERVICE).map(str::to_owned)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("invalid TRAKA_KEYCHAIN_SERVICE: must be valid ASCII".into())
+        }
+    }
+}
+
+struct CmdOutput {
+    status: ExitStatus,
+    stdout: Zeroizing<Vec<u8>>,
+    stderr: Vec<u8>,
+}
+
+fn run_with_timeout(
+    mut cmd: Command,
+    stdin_bytes: Option<Zeroizing<Vec<u8>>>,
+    timeout: Duration,
+    label: &str,
+) -> Result<CmdOutput, String> {
+    cmd.stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run {label}: {e}"))?;
+
+    let (out_tx, out_rx) = mpsc::sync_channel(1);
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Zeroizing::new(Vec::new());
+            let res = stdout.read_to_end(&mut buf).map(|_| buf);
+            let _ = out_tx.send(res);
+        });
+    }
+    let (err_tx, err_rx) = mpsc::sync_channel(1);
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = stderr.read_to_end(&mut buf).map(|_| buf);
+            let _ = err_tx.send(res);
+        });
+    }
+    let in_rx = match (child.stdin.take(), stdin_bytes) {
+        (Some(mut stdin), Some(bytes)) => {
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let res = match stdin.write_all(&bytes) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                    Err(e) => Err(e),
+                };
+                drop(stdin);
+                let _ = tx.send(res);
+            });
+            Some(rx)
+        }
+        _ => None,
+    };
+
+    // A locked login keychain can leave /usr/bin/security waiting indefinitely for GUI approval.
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_rx.recv_timeout(Duration::from_millis(50));
+                    let _ = err_rx.recv_timeout(Duration::from_millis(50));
+                    return Err(format!("{label} timed out after {}ms", timeout.as_millis()));
+                }
+                std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting for {label}: {e}"));
+            }
+        }
+    };
+
+    let drain_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(50));
+    if let Some(rx) = in_rx {
+        rx.recv_timeout(drain_wait)
+            .map_err(|_| format!("{label} stdin write timed out"))?
+            .map_err(|e| format!("failed writing to {label}: {e}"))?;
+    }
+    let stdout = out_rx
+        .recv_timeout(drain_wait)
+        .map_err(|_| format!("{label} stdout drain timed out"))?
+        .map_err(|e| format!("failed reading {label} stdout: {e}"))?;
+    let stderr = err_rx
+        .recv_timeout(drain_wait)
+        .map_err(|_| format!("{label} stderr drain timed out"))?
+        .map_err(|e| format!("failed reading {label} stderr: {e}"))?;
+
+    Ok(CmdOutput { status, stdout, stderr })
+}
+
+fn keychain_read(timeout: Duration) -> Result<Option<PromptKey>, String> {
+    let service = keychain_service()?;
     read_service(&service, timeout)
 }
 
-fn read_service(service: &str, timeout: Option<Duration>) -> Result<Option<PromptKey>, String> {
-    let mut child = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-a", KEYCHAIN_ACCOUNT, "-w"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run /usr/bin/security: {e}"))?;
-    // A locked login keychain can leave the security helper waiting for GUI approval.
-    if let Some(limit) = timeout {
-        let start = Instant::now();
-        while child.try_wait().map_err(|e| e.to_string())?.is_none() {
-            if start.elapsed() >= limit {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Keychain read timed out".into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+fn read_service(service: &str, timeout: Duration) -> Result<Option<PromptKey>, String> {
+    let service = validate_keychain_service(service)?;
+    let mut cmd = Command::new("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", service, "-a", KEYCHAIN_ACCOUNT, "-w"]);
+    let out = run_with_timeout(cmd, None, timeout, "Keychain read")?;
     if out.status.success() {
         let hex = Zeroizing::new(String::from_utf8_lossy(&out.stdout).trim().to_string());
         let raw = decode_hex_32(&hex)?;
@@ -153,34 +259,30 @@ fn read_service(service: &str, timeout: Option<Duration>) -> Result<Option<Promp
 }
 
 fn keychain_store(raw: &[u8; 32]) -> Result<(), String> {
+    let service = keychain_service()?;
+    store_service(&service, raw, KEYCHAIN_TIMEOUT)
+}
+
+fn store_service(service: &str, raw: &[u8; 32], timeout: Duration) -> Result<(), String> {
+    let service = validate_keychain_service(service)?;
     // Pass via stdin (`security -i`) so the key hex never appears in process argv (`ps`).
     let hex = Zeroizing::new(encode_hex(raw));
-    let mut child = Command::new("/usr/bin/security")
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn /usr/bin/security: {e}"))?;
-    let service = keychain_service();
-    if let Some(mut stdin) = child.stdin.take() {
-        let cmd = Zeroizing::new(format!(
+    let stdin_cmd = Zeroizing::new(
+        format!(
             "add-generic-password -s {service} -a {KEYCHAIN_ACCOUNT} -w {}\n",
             hex.as_str()
-        ));
-        stdin
-            .write_all(cmd.as_bytes())
-            .map_err(|e| format!("failed writing to /usr/bin/security: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for /usr/bin/security: {e}"))?;
+        )
+        .into_bytes(),
+    );
+    let mut cmd = Command::new("/usr/bin/security");
+    cmd.arg("-i");
+    let out = run_with_timeout(cmd, Some(stdin_cmd), timeout, "Keychain store")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("Keychain store failed (exit {:?}): {err}", out.status.code()));
     }
     // Verify round-trip readback so we know the item is accessible.
-    if !read_service(&service, None)?.is_some_and(|key| *key.bytes == *raw) {
+    if !read_service(service, timeout)?.is_some_and(|key| *key.bytes == *raw) {
         return Err("Keychain readback did not match the generated key".into());
     }
     Ok(())
@@ -1571,7 +1673,7 @@ pub fn run_retro(db: &Path, days: u32, harness: &str, as_json: bool, aggregates_
             "after_interrupt_count": interrupts, "after_interrupt_burn": interrupt_burn, "one_shot_win_count": wins }));
         return Ok(());
     }
-    let key = keychain_read(as_json.then_some(Duration::from_secs(1))).ok().flatten();
+    let key = keychain_read(if as_json { Duration::from_secs(1) } else { KEYCHAIN_TIMEOUT }).ok().flatten();
 
     // 4. Top repeated human prompts (skill / rule candidates).
     let rep_sql = "
@@ -1760,6 +1862,97 @@ mod tests {
     #[test]
     fn default_keychain_service_is_dev_traka() {
         assert_eq!(KEYCHAIN_SERVICE, "dev.traka");
+    }
+
+    #[test]
+    fn validates_keychain_service_and_rejects_interactive_injection() {
+        for valid in [
+            KEYCHAIN_SERVICE,
+            "com.traka.prompts",
+            "dev.traka:test_1/v2-local",
+            "traka01",
+        ] {
+            assert_eq!(validate_keychain_service(valid).unwrap(), valid);
+        }
+
+        let overlong = "a".repeat(256);
+        let bad_inputs = [
+            "",
+            "   ",
+            "dev traka",
+            "dev.traka ",
+            " dev.traka",
+            "dev.traka\ndelete-keychain login.keychain",
+            "dev.traka\radd-generic-password -s evil -a a -w 00",
+            "dev.traka\tfoo",
+            "dev'traka",
+            "dev\"traka",
+            "dev\\traka",
+            "dev\0traka",
+            "dev\x1btraka",
+            "dev\x7ftraka",
+            "-s",
+            "--help",
+            "dev.traka;id",
+            "dev.traka$HOME",
+            "dev.traka🔒",
+            overlong.as_str(),
+        ];
+        for bad in bad_inputs {
+            assert!(validate_keychain_service(bad).is_err(), "accepted {bad:?}");
+            assert!(
+                store_service(bad, &[0x24; 32], Duration::from_millis(50)).is_err(),
+                "store_service accepted {bad:?}"
+            );
+            assert!(
+                read_service(bad, Duration::from_millis(50)).is_err(),
+                "read_service accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subprocess_timeout_kills_and_reaps_child_and_drains_large_pipes() {
+        let dir = std::env::temp_dir().join(format!("traka-kc-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("child.pid");
+
+        let mut sleep_cmd = Command::new("/bin/sh");
+        sleep_cmd
+            .args(["-c", "echo $$ > \"$1\" && exec /bin/sleep 30", "sh"])
+            .arg(&pid_file);
+        let started = Instant::now();
+        let err = run_with_timeout(sleep_cmd, None, Duration::from_millis(180), "Keychain sleep")
+            .err()
+            .expect("sleeping child must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_secs(3), "timeout hung: {:?}", started.elapsed());
+
+        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "child PID was not recorded before timeout");
+        let probe = Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!probe.success(), "timed-out child PID {pid} is still alive or unreaped zombie");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Concurrent pipe draining must not deadlock past the 64 KiB macOS pipe buffer.
+        let payload = vec![b'k'; 256 * 1024];
+        let mut cat_cmd = Command::new("/bin/cat");
+        cat_cmd.args(["-"]);
+        let out = run_with_timeout(
+            cat_cmd,
+            Some(Zeroizing::new(payload.clone())),
+            Duration::from_secs(3),
+            "pipe drain",
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(*out.stdout, payload);
     }
 
     #[test]
