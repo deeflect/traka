@@ -511,13 +511,14 @@ fn index_reader(
         loop {
             let line_bytes = match read_bounded_line(&mut reader, &mut line, max_line_bytes)? {
                 BoundedLine::Eof => break,
-                BoundedLine::IncompleteEof(_) => {
+                BoundedLine::IncompleteEof(_)
+                | BoundedLine::Oversized { has_newline: false, .. } => {
                     if mtime_ms == -1 {
                         return Err("incomplete line in sealed T3 archive".into());
                     }
                     break;
                 }
-                BoundedLine::Oversized { total_bytes, .. } => {
+                BoundedLine::Oversized { total_bytes, has_newline: true } => {
                     let at = offset;
                     offset += total_bytes;
                     eprintln!(
@@ -1428,14 +1429,50 @@ mod tests {
         assert_eq!(ingest_path_with_max_line(&mut db, &live, false, None, 128).unwrap(), T3IngestStats::default());
 
         OpenOptions::new().append(true).open(&live).unwrap().write_all(&vec![b'Z'; 300]).unwrap();
-        let s2 = ingest_path_with_max_line(&mut db, &live, false, None, 128).unwrap();
-        assert_eq!((s2.events, s2.skipped), (0, 1));
-        assert_eq!(mark(&db), (raw.len() + 300) as u64);
+        let s2 = ingest_path_with_max_line(&mut db, &live, false, Some(1), 128).unwrap();
+        assert_eq!((s2.events, s2.skipped), (0, 0));
+        assert_eq!(mark(&db), raw.len() as u64);
+        assert!(!dir.join("archive").exists());
 
-        OpenOptions::new().append(true).open(&live).unwrap().write_all(b"{\"ts\":\"2026-12-25T10:00:03Z\",\"event\":\"appended\"}\n").unwrap();
+        let tail: Vec<u8> = [
+            b"tail-of-oversized\n".as_slice(),
+            br#"{"ts":"2026-12-25T10:00:03Z","event":"appended"}"#,
+            b"\n",
+        ].concat();
+        OpenOptions::new().append(true).open(&live).unwrap().write_all(&tail).unwrap();
         let s3 = ingest_path_with_max_line(&mut db, &live, false, None, 128).unwrap();
-        assert_eq!((s3.events, s3.skipped), (1, 0));
+        assert_eq!((s3.events, s3.skipped), (1, 1));
+        assert_eq!(mark(&db), (raw.len() + 300 + tail.len()) as u64);
         assert_eq!(events_str(&db), "before,after,third,appended");
+
+        let s_full = ingest_path_with_max_line(&mut db, &live, true, None, 128).unwrap();
+        assert_eq!((s_full.events, s_full.skipped), (4, 3));
+        assert_eq!(mark(&db), (raw.len() + 300 + tail.len()) as u64);
+        assert_eq!(events_str(&db), "before,after,third,appended");
+
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sealed_t3_archive_rejects_unterminated_oversized_line() {
+        let dir = std::env::temp_dir().join(format!("traka-t3-sealed-oversize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db = open_db(&dir.join("trace.db")).unwrap();
+
+        let payload: Vec<u8> = [
+            br#"{"ts":"2026-12-25T10:00:00Z","event":"ok"}"#.as_slice(),
+            b"\n",
+            &vec![b'X'; 300],
+        ].concat();
+        let sealed = dir.join("sealed.ndjson");
+        let src = SourceMeta { path: &sealed, id: "1:1", mtime_ms: -1 };
+        let tx = db.transaction().unwrap();
+        let mut stats = T3IngestStats::default();
+        let err = index_reader(&tx, &src, BufReader::new(payload.as_slice()), 0, &mut stats, 128).unwrap_err();
+        assert!(err.to_string().contains("incomplete line in sealed T3 archive"), "unexpected err: {err}");
+        drop(tx);
 
         drop(db);
         fs::remove_dir_all(&dir).unwrap();

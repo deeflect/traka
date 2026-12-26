@@ -703,6 +703,15 @@ mod tests {
         assert!(path.is_file());
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM live_events", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_live_event BEFORE INSERT ON live_events WHEN NEW.ts_ms = 250 \
+             BEGIN SELECT RAISE(ABORT, 'simulated db error'); END;",
+        ).unwrap();
+        assert!(drain_file_with_limits(&conn, &path, 200, 1).is_err());
+        assert!(path.is_file());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM live_events", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        conn.execute_batch("DROP TRIGGER fail_second_live_event").unwrap();
+
         let ok_rdr = BufReader::with_capacity(9, FlakyReader { data: &file_bytes, pos: 0, fail_at: None, eintr: false });
         let outer_tx = conn.unchecked_transaction().unwrap();
         assert_eq!(drain_open_file(&outer_tx, &path, ok_rdr, 200, 2).unwrap(), 3);
