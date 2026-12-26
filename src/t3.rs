@@ -157,7 +157,60 @@ pub struct T3IngestStats {
 }
 
 const ROTATE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_T3_LINE_BYTES: usize = 16 * 1024 * 1024;
 type ResultBox<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Complete(u64),
+    IncompleteEof(u64),
+    Oversized { total_bytes: u64, has_newline: bool },
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max_bytes: usize) -> io::Result<BoundedLine> {
+    buf.clear();
+    let (mut total_bytes, mut oversized) = (0u64, false);
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(if total_bytes == 0 {
+                BoundedLine::Eof
+            } else if oversized {
+                BoundedLine::Oversized { total_bytes, has_newline: false }
+            } else {
+                BoundedLine::IncompleteEof(total_bytes)
+            });
+        }
+        let (content_len, take_len, has_nl) = match memchr::memchr(b'\n', chunk) {
+            Some(i) => (i, i + 1, true),
+            None => (chunk.len(), chunk.len(), false),
+        };
+        total_bytes += take_len as u64;
+        if !oversized {
+            if buf.len() + content_len <= max_bytes {
+                buf.extend_from_slice(&chunk[..take_len]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+        }
+        reader.consume(take_len);
+        if has_nl {
+            return Ok(if oversized {
+                BoundedLine::Oversized { total_bytes, has_newline: true }
+            } else {
+                BoundedLine::Complete(total_bytes)
+            });
+        }
+    }
+}
+
+struct SourceMeta<'a> { path: &'a Path, id: &'a str, mtime_ms: i64 }
 
 pub fn ingest(conn: &mut Connection, home: &Path, full: bool) -> Result<T3IngestStats, String> {
     let path = resolve_events_path(home);
@@ -265,6 +318,16 @@ fn needs_ingest_work(
 }
 
 fn ingest_path(conn: &mut Connection, live: &Path, full: bool, limit: Option<u64>) -> ResultBox<T3IngestStats> {
+    ingest_path_with_max_line(conn, live, full, limit, MAX_T3_LINE_BYTES)
+}
+
+fn ingest_path_with_max_line(
+    conn: &mut Connection,
+    live: &Path,
+    full: bool,
+    limit: Option<u64>,
+    max_line_bytes: usize,
+) -> ResultBox<T3IngestStats> {
     let parent = live.parent().ok_or("missing T3 log directory")?;
     let lock = match File::open(parent) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T3IngestStats::default()),
@@ -302,12 +365,12 @@ fn ingest_path(conn: &mut Connection, live: &Path, full: bool, limit: Option<u64
                     params![raw.to_string_lossy(), live.to_string_lossy()])?;
             }
             if raw.try_exists()? {
-                index_raw(&tx, raw, &mut stats)?;
+                index_raw(&tx, raw, &mut stats, max_line_bytes)?;
             } else {
-                index_compressed(&tx, raw, id, &mut stats)?;
+                index_compressed(&tx, raw, id, &mut stats, max_line_bytes)?;
             }
         }
-        let active = index_raw(&tx, live, &mut stats)?;
+        let active = index_raw(&tx, live, &mut stats, max_line_bytes)?;
         tx.commit()?;
 
         let Some(limit) = limit else { break };
@@ -334,7 +397,12 @@ fn ingest_path(conn: &mut Connection, live: &Path, full: bool, limit: Option<u64
     Ok(stats)
 }
 
-fn index_raw(tx: &Transaction, path: &Path, stats: &mut T3IngestStats) -> ResultBox<Option<(String, u64)>> {
+fn index_raw(
+    tx: &Transaction,
+    path: &Path,
+    stats: &mut T3IngestStats,
+    max_line_bytes: usize,
+) -> ResultBox<Option<(String, u64)>> {
     let mut file = match File::open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
@@ -347,11 +415,18 @@ fn index_raw(tx: &Transaction, path: &Path, stats: &mut T3IngestStats) -> Result
     let start = start.unwrap_or(0);
     file.seek(SeekFrom::Start(start))?;
     let mtime = meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as i64;
-    let end = index_reader(tx, path, &id, mtime, BufReader::new(file), start, stats)?;
+    let src = SourceMeta { path, id: &id, mtime_ms: mtime };
+    let end = index_reader(tx, &src, BufReader::new(file), start, stats, max_line_bytes)?;
     Ok(Some((id, end)))
 }
 
-fn index_compressed(tx: &Transaction, raw: &Path, id: &str, stats: &mut T3IngestStats) -> ResultBox<()> {
+fn index_compressed(
+    tx: &Transaction,
+    raw: &Path,
+    id: &str,
+    stats: &mut T3IngestStats,
+    max_line_bytes: usize,
+) -> ResultBox<()> {
     let mark = watermark(tx, raw)?;
     if mark.as_ref().is_some_and(|m| m.1 == -1) { return Ok(()); }
     let offset = mark.map_or(0, |m| m.2);
@@ -363,7 +438,8 @@ fn index_compressed(tx: &Transaction, raw: &Path, id: &str, stats: &mut T3Ingest
         if io::copy(&mut (&mut stream).take(offset), &mut io::sink())? != offset {
             return Err("archived T3 log shorter than its watermark".into());
         }
-        index_reader(tx, raw, id, -1, BufReader::new(&mut stream), offset, stats)?;
+        let src = SourceMeta { path: raw, id, mtime_ms: -1 };
+        index_reader(tx, &src, BufReader::new(&mut stream), offset, stats, max_line_bytes)?;
         Ok(())
     })();
     drop(stream);
@@ -397,8 +473,15 @@ fn seal(conn: &Connection, raw: &Path) -> ResultBox<()> {
     Ok(())
 }
 
-fn index_reader(tx: &Transaction, path: &Path, id: &str, mtime_ms: i64,
-    mut reader: impl BufRead, mut offset: u64, stats: &mut T3IngestStats) -> ResultBox<u64> {
+fn index_reader(
+    tx: &Transaction,
+    src: &SourceMeta<'_>,
+    mut reader: impl BufRead,
+    mut offset: u64,
+    stats: &mut T3IngestStats,
+    max_line_bytes: usize,
+) -> ResultBox<u64> {
+    let SourceMeta { path, id, mtime_ms } = *src;
     let indexed_at = Timestamp::now().as_millisecond();
     let mut touched_sessions: BTreeSet<(String, String)> = BTreeSet::new();
 
@@ -426,14 +509,28 @@ fn index_reader(tx: &Transaction, path: &Path, id: &str, mtime_ms: i64,
 
         let mut line = Vec::new();
         loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 { break; }
-            if !line.ends_with(b"\n") {
-                if mtime_ms == -1 { return Err("incomplete line in sealed T3 archive".into()); }
-                break;
-            }
+            let line_bytes = match read_bounded_line(&mut reader, &mut line, max_line_bytes)? {
+                BoundedLine::Eof => break,
+                BoundedLine::IncompleteEof(_) => {
+                    if mtime_ms == -1 {
+                        return Err("incomplete line in sealed T3 archive".into());
+                    }
+                    break;
+                }
+                BoundedLine::Oversized { total_bytes, .. } => {
+                    let at = offset;
+                    offset += total_bytes;
+                    eprintln!(
+                        "traka: skipped oversized T3 event ({total_bytes} bytes > {max_line_bytes}) at {} byte {at}",
+                        path.display()
+                    );
+                    stats.skipped += 1;
+                    continue;
+                }
+                BoundedLine::Complete(total_bytes) => total_bytes,
+            };
             let at = offset;
-            offset += line.len() as u64;
+            offset += line_bytes;
             if line.trim_ascii().is_empty() { continue; }
             // A torn or foreign line must not hold back every committed line after it.
             let v: Value = match serde_json::from_slice(&line) {
@@ -1280,5 +1377,67 @@ mod tests {
 
         drop(db);
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn oversized_t3_lines_are_skipped_with_accurate_byte_offset_watermark() {
+        use std::io::Write;
+        struct InterruptOnce<'a> { inner: &'a [u8], pos: usize, hit: bool }
+        impl Read for InterruptOnce<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if !self.hit && self.pos > 0 { self.hit = true; return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR")); }
+                let rem = &self.inner[self.pos..];
+                let n = out.len().min(5).min(rem.len());
+                out[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let mut rdr = BufReader::with_capacity(7, InterruptOnce { inner: b"exact10chr\n0123456789X\nok\nunterminated_oversized", pos: 0, hit: false });
+        let mut buf = Vec::new();
+        assert_eq!(read_bounded_line(&mut rdr, &mut buf, 10).unwrap(), BoundedLine::Complete(11));
+        assert_eq!(buf, b"exact10chr\n");
+        assert_eq!(read_bounded_line(&mut rdr, &mut buf, 10).unwrap(), BoundedLine::Oversized { total_bytes: 12, has_newline: true });
+        assert!(buf.is_empty());
+        assert_eq!(read_bounded_line(&mut rdr, &mut buf, 10).unwrap(), BoundedLine::Complete(3));
+        assert_eq!(read_bounded_line(&mut rdr, &mut buf, 10).unwrap(), BoundedLine::Oversized { total_bytes: 22, has_newline: false });
+        assert_eq!(read_bounded_line(&mut rdr, &mut buf, 10).unwrap(), BoundedLine::Eof);
+
+        let dir = std::env::temp_dir().join(format!("traka-t3-oversize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("t3-events.ndjson");
+        let mut db = open_db(&dir.join("trace.db")).unwrap();
+
+        let raw: Vec<u8> = [
+            br#"{"ts":"2026-12-25T10:00:00Z","event":"before"}"#.as_slice(), b"\n{\"event\":\"giant\",\"blob\":\"",
+            &vec![0xfeu8; 4096], b"\"}\n",
+            br#"{"ts":"2026-12-25T10:00:01Z","event":"after"}"#, b"\n",
+            &vec![b'A'; 512], b"\n",
+            br#"{"ts":"2026-12-25T10:00:02Z","event":"third"}"#, b"\n",
+        ].concat();
+        fs::write(&live, &raw).unwrap();
+
+        let s1 = ingest_path_with_max_line(&mut db, &live, false, None, 128).unwrap();
+        assert_eq!((s1.events, s1.skipped), (3, 2));
+        let events_str = |db: &Connection| db.query_row("SELECT group_concat(event) FROM (SELECT event FROM t3_events ORDER BY id)", [], |r| r.get::<_, String>(0)).unwrap();
+        let mark = |db: &Connection| db.query_row("SELECT size_bytes FROM files WHERE harness='t3'", [], |r| r.get::<_, u64>(0)).unwrap();
+        assert_eq!(events_str(&db), "before,after,third");
+        assert_eq!(mark(&db), raw.len() as u64);
+        assert_eq!(ingest_path_with_max_line(&mut db, &live, false, None, 128).unwrap(), T3IngestStats::default());
+
+        OpenOptions::new().append(true).open(&live).unwrap().write_all(&vec![b'Z'; 300]).unwrap();
+        let s2 = ingest_path_with_max_line(&mut db, &live, false, None, 128).unwrap();
+        assert_eq!((s2.events, s2.skipped), (0, 1));
+        assert_eq!(mark(&db), (raw.len() + 300) as u64);
+
+        OpenOptions::new().append(true).open(&live).unwrap().write_all(b"{\"ts\":\"2026-12-25T10:00:03Z\",\"event\":\"appended\"}\n").unwrap();
+        let s3 = ingest_path_with_max_line(&mut db, &live, false, None, 128).unwrap();
+        assert_eq!((s3.events, s3.skipped), (1, 0));
+        assert_eq!(events_str(&db), "before,after,third,appended");
+
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
