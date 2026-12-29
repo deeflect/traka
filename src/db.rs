@@ -849,7 +849,12 @@ pub fn finalize_session(data: &mut SessionData) {
         let t = &mut cur[0];
         let gap = (t.ts_ms - p.ts_ms).max(0);
         t.gap_ms = Some(gap);
+        // When >=75% of the previous turn's prefix hit cache, a low cache_hit_pct is simply
+        // large fresh tool output (e.g. parallel read_file bursts), not a KV cache bust.
+        let prev_prefix_cached = p.prompt_tok_est >= 8_000
+            && t.cache_read_tok >= (p.prompt_tok_est * 75) / 100;
         let busted = t.prompt_tok_est >= 4_000
+            && !prev_prefix_cached
             && (t.cache_hit_pct < 50.0 || (p.prompt_tok_est >= 8_000 && t.cache_read_tok < (p.prompt_tok_est * 65) / 100));
         if busted {
             t.bust_reason = Some(if compaction_between(p.ts_ms, t.ts_ms) {
