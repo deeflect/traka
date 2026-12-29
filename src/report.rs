@@ -100,8 +100,7 @@ pub(crate) fn open_ro(db: &Path) -> Result<Connection, String> {
     }
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("open {}: {e}", db.display()))?;
-    let _ = conn.pragma_update(None, "mmap_size", 3_000_000_000_i64);
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = crate::db::apply_ro_pragmas(&conn);
     Ok(conn)
 }
 

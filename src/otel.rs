@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
-use crate::db::{lock_db_timeout, open_db, publish_context, QuotaCache};
+use crate::db::{lock_db_timeout, open_db, publish_context, retry_sqlite_busy, QuotaCache};
 use crate::{live, t3};
 
 pub(crate) fn format_otel_env_warning(existing: Option<&str>, port: u16) -> Option<String> {
@@ -71,8 +71,8 @@ const MAX_CONCURRENT_CONNS: usize = 16;
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const FORWARD_QUEUE_CAP: usize = 64;
-const BG_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const HTTP_LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+const BG_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_CAP_ERR: &str = "chunked body exceeds cap";
 
 pub fn otel_lock_path(db_path: &Path) -> Option<PathBuf> {
@@ -298,14 +298,14 @@ fn run_background_tick(
     lock_timeout: Duration,
 ) -> Result<(), String> {
     let _guard = lock_db_timeout(quota_db, lock_timeout)?;
-    if let Err(e) = live::drain_hook_queue(conn, t3_home) {
+    if let Err(e) = retry_sqlite_busy(|| live::drain_hook_queue(conn, t3_home)) {
         eprintln!("hook queue drain: {e}");
     }
     quota.ingest(conn);
-    if let Err(e) = t3::ingest(conn, t3_home, false) {
+    if let Err(e) = retry_sqlite_busy(|| t3::ingest(conn, t3_home, false)) {
         eprintln!("T3 ingest: {e}");
     }
-    if let Err(e) = publish_context(conn, t3_home) {
+    if let Err(e) = retry_sqlite_busy(|| publish_context(conn, t3_home)) {
         eprintln!("context publish: {e}");
     }
     *ticks = ticks.wrapping_add(1);
@@ -765,6 +765,7 @@ fn handle_request_inner(
             "200 OK"
         }
         Err(IngestError::Payload) => BAD_REQUEST,
+        Err(IngestError::Busy) => "503 Service Unavailable",
         Err(IngestError::Storage) => "500 Internal Server Error",
     }
 }
@@ -835,12 +836,53 @@ pub fn decode_chunked(reader: &mut impl BufRead, cap: usize) -> Result<Vec<u8>, 
 #[derive(Debug)]
 enum IngestError {
     Payload,
+    Busy,
     Storage,
 }
 
+impl std::fmt::Display for IngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Payload => f.write_str("invalid payload"),
+            Self::Busy => f.write_str("database is locked"),
+            Self::Storage => f.write_str("storage error"),
+        }
+    }
+}
+
 impl From<rusqlite::Error> for IngestError {
-    fn from(_: rusqlite::Error) -> Self {
-        Self::Storage
+    fn from(e: rusqlite::Error) -> Self {
+        if crate::db::is_sqlite_busy(&e.to_string()) {
+            Self::Busy
+        } else {
+            Self::Storage
+        }
+    }
+}
+
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self { conn, committed: false })
+    }
+
+    fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
     }
 }
 
@@ -856,6 +898,10 @@ fn ingest_otlp_json(conn: &Connection, kind: &str, body: &[u8]) -> Result<usize,
 }
 
 fn ingest_otlp_value(conn: &Connection, kind: &str, value: &Value) -> Result<usize, IngestError> {
+    retry_sqlite_busy(|| ingest_otlp_value_once(conn, kind, value))
+}
+
+fn ingest_otlp_value_once(conn: &Connection, kind: &str, value: &Value) -> Result<usize, IngestError> {
     let (resource_key, scope_key, record_key, time_key) = match kind {
         "log" => ("resourceLogs", "scopeLogs", "logRecords", "timeUnixNano"),
         "metric" => ("resourceMetrics", "scopeMetrics", "metrics", "timeUnixNano"),
@@ -869,9 +915,9 @@ fn ingest_otlp_value(conn: &Connection, kind: &str, value: &Value) -> Result<usi
 
     let now_ms = Timestamp::now().as_millisecond();
     let mut count = 0;
-    let tx = conn.unchecked_transaction()?;
+    let tx = ImmediateTx::begin(conn)?;
     {
-        let mut stmt = tx.prepare_cached(
+        let mut stmt = tx.conn.prepare_cached(
             "INSERT INTO otel_events (ts_ms, harness, kind, name, status_code, duration_ms, attempt, tokens, attrs_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
@@ -1024,7 +1070,7 @@ fn ingest_otlp_value(conn: &Connection, kind: &str, value: &Value) -> Result<usi
 
     if count > 0 {
         if kind == "metric" {
-            tx.prepare_cached(
+            tx.conn.prepare_cached(
                 "DELETE FROM otel_events
                  WHERE kind = 'metric'
                    AND id <= COALESCE(
@@ -1035,7 +1081,7 @@ fn ingest_otlp_value(conn: &Connection, kind: &str, value: &Value) -> Result<usi
             .execute([MAX_OTLP_METRIC_ROWS])?;
         }
         // shortcut: gaps from individual row deletions can leave fewer survivors, use exact row counts if needed.
-        tx.prepare_cached(
+        tx.conn.prepare_cached(
             "DELETE FROM otel_events WHERE id <= (SELECT MAX(id) FROM otel_events) - ?1",
         )?
         .execute([MAX_OTLP_ROWS])?;

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use ring::rand::{SecureRandom, SystemRandom};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -1253,11 +1253,7 @@ pub struct PromptsOpts {
 }
 
 pub fn run_prompts(db: &Path, opts: &PromptsOpts) -> Result<(), String> {
-    if !db.is_file() {
-        return Err(format!("DB not found at {} — run `traka sync` first", db.display()));
-    }
-    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("open {}: {e}", db.display()))?;
+    let conn = crate::report::open_ro(db)?;
     let cutoff_ms = Timestamp::now().as_millisecond() - i64::from(opts.days.max(1)) * 86_400_000;
     let h_filter = (opts.harness != "all").then_some(opts.harness.as_str());
     let key = if opts.no_text && opts.search.is_none() {
@@ -1521,11 +1517,7 @@ const PERMISSION_STALLS: &str = "
 
 /// One-command prompt & permission friction retrospective (`traka retro`).
 pub fn run_retro(db: &Path, days: u32, harness: &str, as_json: bool, aggregates_only: bool) -> Result<(), String> {
-    if !db.is_file() {
-        return Err(format!("DB not found at {} — run `traka sync` first", db.display()));
-    }
-    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("open {}: {e}", db.display()))?;
+    let conn = crate::report::open_ro(db)?;
     let cutoff_ms = Timestamp::now().as_millisecond() - i64::from(days.max(1)) * 86_400_000;
     let h_filter = (harness != "all").then_some(harness);
 

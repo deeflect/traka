@@ -179,18 +179,83 @@ pub fn parse_num_ts_ms(v: Option<&Value>) -> Option<i64> {
     i64::try_from(ms).ok()
 }
 
-pub fn file_stamp(path: &Path) -> Option<(i64, u64)> {
+pub const DB_BUSY_TIMEOUT_MS: u64 = 15_000;
+pub const DB_RO_BUSY_TIMEOUT_MS: u64 = 10_000;
+pub const DB_CACHE_SIZE_KIB: i64 = -65_536;
+
+pub fn is_sqlite_busy(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("database is locked") || lower.contains("database is busy")
+}
+
+/// Retries a closure with exponential backoff when SQLite returns `SQLITE_BUSY` / `SQLITE_LOCKED`.
+pub fn retry_sqlite_busy<T, E: std::fmt::Display>(mut op: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    const DELAYS_MS: &[u64] = &[50, 100, 200, 400, 800];
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < DELAYS_MS.len() && is_sqlite_busy(&e.to_string()) => {
+                std::thread::sleep(Duration::from_millis(DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub fn apply_write_pragmas(conn: &Connection, is_mem: bool) -> Result<(), String> {
+    conn.busy_timeout(Duration::from_millis(DB_BUSY_TIMEOUT_MS))
+        .map_err(|e| e.to_string())?;
+    if !is_mem {
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap_or_default();
+        if !mode.eq_ignore_ascii_case("wal") {
+            conn.execute_batch("PRAGMA journal_mode=WAL;")
+                .map_err(|e| format!("journal_mode: {e}"))?;
+        }
+    }
+    conn.execute_batch(&format!(
+        "PRAGMA synchronous=NORMAL;
+         PRAGMA cache_size={DB_CACHE_SIZE_KIB};
+         PRAGMA temp_store=MEMORY;
+         PRAGMA foreign_keys=OFF;"
+    ))
+    .map_err(|e| format!("pragmas: {e}"))
+}
+
+pub fn apply_ro_pragmas(conn: &Connection) -> Result<(), String> {
+    conn.busy_timeout(Duration::from_millis(DB_RO_BUSY_TIMEOUT_MS))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch(&format!(
+        "PRAGMA cache_size={DB_CACHE_SIZE_KIB};
+         PRAGMA temp_store=MEMORY;
+         PRAGMA mmap_size=3000000000;"
+    ))
+    .map_err(|e| format!("ro pragmas: {e}"))
+}
+
+pub fn file_stamp_no_wal(path: &Path) -> Option<(i64, u64)> {
     let m = fs::metadata(path).ok()?;
     let mtime: i64 = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis().try_into().ok()?;
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    if let Some((wm, ws)) = fs::metadata(PathBuf::from(wal)).ok().and_then(|w| {
-        let t: i64 = w.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis().try_into().ok()?;
-        Some((t, w.len()))
-    }) {
-        return Some((mtime.max(wm), m.len().saturating_add(ws)));
-    }
     Some((mtime, m.len()))
+}
+
+pub fn file_stamp(path: &Path) -> Option<(i64, u64)> {
+    let (mtime, len) = file_stamp_no_wal(path)?;
+    // Only SQLite `.db` files can have a `-wal` sidecar; skip wasted stat() syscalls on `.jsonl`/`.zst`.
+    if path.extension().is_some_and(|e| e == "db") {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        if let Some((wm, ws)) = fs::metadata(PathBuf::from(wal)).ok().and_then(|w| {
+            let t: i64 = w.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis().try_into().ok()?;
+            Some((t, w.len()))
+        }) {
+            return Some((mtime.max(wm), len.saturating_add(ws)));
+        }
+    }
+    Some((mtime, len))
 }
 
 #[derive(Debug, Clone)]
@@ -410,31 +475,23 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
         }
     }
     let mut conn = Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    conn.busy_timeout(std::time::Duration::from_millis(15000)).map_err(|e| e.to_string())?;
+    conn.busy_timeout(Duration::from_millis(DB_BUSY_TIMEOUT_MS)).map_err(|e| e.to_string())?;
     if !new_db {
         let ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0);
         if ver >= SCHEMA_VERSION
             && has_read_path(&conn).unwrap_or(false)
             && has_perf_indexes(&conn).unwrap_or(false)
         {
-            conn.execute_batch(
-                "PRAGMA synchronous=NORMAL;
-                 PRAGMA temp_store=MEMORY;
-                 PRAGMA foreign_keys=OFF;",
-            )
-            .map_err(|e| format!("pragmas: {e}"))?;
+            apply_write_pragmas(&conn, is_mem)?;
             tighten_db_perms(path);
             return Ok(conn);
         }
     }
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
-         PRAGMA auto_vacuum=INCREMENTAL;
-         PRAGMA temp_store=MEMORY;
-         PRAGMA foreign_keys=OFF;",
-    )
-    .map_err(|e| format!("pragmas: {e}"))?;
+    if new_db && !is_mem {
+        conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
+            .map_err(|e| format!("auto_vacuum: {e}"))?;
+    }
+    apply_write_pragmas(&conn, is_mem)?;
 
     let _guard = lock_db(path)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -474,11 +531,13 @@ pub fn has_read_path(conn: &Connection) -> rusqlite::Result<bool> {
 
 fn has_perf_indexes(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT COUNT(*) = 4 FROM sqlite_schema WHERE type='index' AND name IN (
+        "SELECT COUNT(*) = 6 FROM sqlite_schema WHERE type='index' AND name IN (
             'idx_tools_ts_harness_err',
             'idx_live_events_ts_cov',
             'idx_files_indexed_at',
-            'idx_t3_prunable_ts'
+            'idx_t3_prunable_ts',
+            'idx_t3_tool_payload_ts',
+            'idx_otel_events_ts_only'
         )",
         [],
         |r| r.get(0),
@@ -713,6 +772,8 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              WHERE event IN ('provider.turn.trace', 'provider.tool.trace');
          CREATE INDEX IF NOT EXISTS idx_t3_prunable_ts ON t3_events(ts_ms)
              WHERE event NOT IN ('provider.turn.trace', 'provider.tool.trace');
+         CREATE INDEX IF NOT EXISTS idx_t3_tool_payload_ts ON t3_events(ts_ms)
+             WHERE event = 'provider.tool.trace' AND payload_json IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_t3_events_harness ON t3_events(harness, ts_ms);
          CREATE INDEX IF NOT EXISTS idx_turns_harness_ts ON turns(harness, ts_ms);
          CREATE INDEX IF NOT EXISTS idx_turns_bust ON turns(harness, bust_reason);
@@ -723,6 +784,7 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_prompts_harness_ts ON prompts(harness, ts_ms);
          CREATE INDEX IF NOT EXISTS idx_prompts_hash ON prompts(text_hash);
          CREATE INDEX IF NOT EXISTS idx_otel_events_ts ON otel_events(harness, ts_ms);
+         CREATE INDEX IF NOT EXISTS idx_otel_events_ts_only ON otel_events(ts_ms);
          CREATE INDEX IF NOT EXISTS idx_proxy_traces_ts ON proxy_traces(ts_ms);
          CREATE INDEX IF NOT EXISTS idx_errors_harness_ts ON harness_errors(harness, ts_ms);
          CREATE INDEX IF NOT EXISTS idx_tools_ts ON tool_calls(ts_ms);
@@ -2536,5 +2598,28 @@ mod tests {
         drop(conn_b);
         drop(conn_a);
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn retry_sqlite_busy_backs_off_only_on_busy_errors() {
+        let mut attempts = 0usize;
+        let ok = retry_sqlite_busy(|| -> Result<&'static str, &'static str> {
+            attempts += 1;
+            if attempts < 3 {
+                Err("database is locked")
+            } else {
+                Ok("ok")
+            }
+        });
+        assert_eq!(ok, Ok("ok"));
+        assert_eq!(attempts, 3);
+
+        let mut non_busy_attempts = 0usize;
+        let err = retry_sqlite_busy(|| -> Result<(), &'static str> {
+            non_busy_attempts += 1;
+            Err("syntax error")
+        });
+        assert_eq!(err, Err("syntax error"));
+        assert_eq!(non_busy_attempts, 1);
     }
 }

@@ -20,14 +20,33 @@ pub fn discover(home: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn is_non_transcript_dir(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else { return false };
+    matches!(s, "tool-results" | "memory" | "model-calls") || s.starts_with("pdf-")
+}
+
 fn walk_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            walk_jsonl(&p, out);
-        } else if p.extension().is_some_and(|e| e == "jsonl") {
-            out.push(p);
+        let Ok(ft) = entry.file_type() else { continue };
+        let name = entry.file_name();
+        if ft.is_dir() {
+            if !is_non_transcript_dir(&name) {
+                walk_jsonl(&entry.path(), out);
+            }
+        } else if ft.is_file() {
+            if Path::new(&name).extension().is_some_and(|e| e == "jsonl") {
+                out.push(entry.path());
+            }
+        } else if ft.is_symlink() {
+            let p = entry.path();
+            if p.is_dir() {
+                if !is_non_transcript_dir(&name) {
+                    walk_jsonl(&p, out);
+                }
+            } else if p.extension().is_some_and(|e| e == "jsonl") {
+                out.push(p);
+            }
         }
     }
 }

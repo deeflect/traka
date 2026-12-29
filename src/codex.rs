@@ -36,12 +36,24 @@ pub fn discover(home: &Path) -> Vec<PathBuf> {
 fn walk_rollouts(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            walk_rollouts(&p, out);
-        } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-            if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
-                out.push(p);
+        let Ok(ft) = entry.file_type() else { continue };
+        let name_os = entry.file_name();
+        if ft.is_dir() {
+            walk_rollouts(&entry.path(), out);
+        } else if ft.is_file() {
+            if let Some(name) = name_os.to_str() {
+                if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
+                    out.push(entry.path());
+                }
+            }
+        } else if ft.is_symlink() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk_rollouts(&p, out);
+            } else if let Some(name) = name_os.to_str() {
+                if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
+                    out.push(p);
+                }
             }
         }
     }

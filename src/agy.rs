@@ -11,29 +11,49 @@ use serde::Deserialize;
 
 use crate::db::{fnv_hex, CompactionRow, PromptItemRow, SessionData, ToolRow, TurnRow};
 
-fn collect_db_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_db_dir_with_wal_hint(dir: &Path, out: &mut Vec<(PathBuf, bool)>) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
-    out.extend(
-        rd.flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "db")),
-    );
+    let mut dbs: Vec<(PathBuf, std::ffi::OsString)> = Vec::new();
+    let mut wals: std::collections::HashSet<std::ffi::OsString> = std::collections::HashSet::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str() {
+            if let Some(base) = s.strip_suffix("-wal") {
+                if base.ends_with(".db") {
+                    wals.insert(std::ffi::OsString::from(base));
+                    continue;
+                }
+            }
+            if s.ends_with(".db") {
+                dbs.push((entry.path(), name));
+            }
+        }
+    }
+    for (p, name) in dbs {
+        let has_wal = wals.contains(&name);
+        out.push((p, has_wal));
+    }
 }
 
-pub fn discover(home: &Path) -> Vec<PathBuf> {
+pub fn discover_with_wal_hint(home: &Path) -> Vec<(PathBuf, bool)> {
     let mut out = Vec::new();
-    collect_db_dir(&home.join(".gemini/antigravity-cli/conversations"), &mut out);
+    collect_db_dir_with_wal_hint(&home.join(".gemini/antigravity-cli/conversations"), &mut out);
     // T3 Code isolates each Antigravity instance under ~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/conversations/.
     if let Ok(profiles) = fs::read_dir(home.join(".t3/userdata/providers/antigravity")) {
         for entry in profiles.flatten() {
-            collect_db_dir(&entry.path().join("antigravity-acp/conversations"), &mut out);
+            collect_db_dir_with_wal_hint(&entry.path().join("antigravity-acp/conversations"), &mut out);
         }
     }
-    out.sort();
-    out.dedup();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
     out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn discover(home: &Path) -> Vec<PathBuf> {
+    discover_with_wal_hint(home).into_iter().map(|(p, _)| p).collect()
 }
 
 fn wal_path(db: &Path) -> PathBuf {

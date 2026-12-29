@@ -343,35 +343,43 @@ fn ingest_path_with_max_line(
         if !full && pass == 0 && !needs_ingest_work(conn, live, &chunks)? {
             break;
         }
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if full && pass == 0 {
-            tx.execute("DELETE FROM t3_events", [])?;
-            tx.execute("DELETE FROM live_events WHERE event='t3-tool'", [])?;
-            tx.execute("DELETE FROM files WHERE harness='t3'", [])?;
-        } else if pass == 0 && live.ends_with(".local/share/traka/t3-events.ndjson") {
-            // A same-volume directory rename preserves file identities and offsets, but changes watermark keys.
-            let legacy = parent.with_file_name("harness-trace");
-            let mut adopt = tx.prepare_cached("UPDATE OR IGNORE files SET path=?1 WHERE path=?2 AND harness='t3'")?;
-            for path in std::iter::once(live).chain(chunks.keys().map(PathBuf::as_path)) {
-                let old = legacy.join(path.strip_prefix(parent)?);
-                adopt.execute(params![path.to_string_lossy(), old.to_string_lossy()])?;
+        let (active, pass_stats) = crate::db::retry_sqlite_busy(|| -> ResultBox<(Option<(String, u64)>, T3IngestStats)> {
+            let mut local_stats = T3IngestStats::default();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if full && pass == 0 {
+                tx.execute("DELETE FROM t3_events", [])?;
+                tx.execute("DELETE FROM live_events WHERE event='t3-tool'", [])?;
+                tx.execute("DELETE FROM files WHERE harness='t3'", [])?;
+            } else if pass == 0 && live.ends_with(".local/share/traka/t3-events.ndjson") {
+                // A same-volume directory rename preserves file identities and offsets, but changes watermark keys.
+                let legacy = parent.with_file_name("harness-trace");
+                let mut adopt = tx.prepare_cached("UPDATE OR IGNORE files SET path=?1 WHERE path=?2 AND harness='t3'")?;
+                for path in std::iter::once(live).chain(chunks.keys().map(PathBuf::as_path)) {
+                    let old = legacy.join(path.strip_prefix(parent)?);
+                    adopt.execute(params![path.to_string_lossy(), old.to_string_lossy()])?;
+                }
             }
-        }
-        let live_mark = watermark(&tx, live)?;
-        for (raw, id) in &chunks {
-            // Adopt the committed live offset after rename, including on another or rebuilt DB.
-            if live_mark.as_ref().is_some_and(|m| same_inode(&m.0, id)) {
-                tx.execute("UPDATE OR IGNORE files SET path=?1 WHERE path=?2",
-                    params![raw.to_string_lossy(), live.to_string_lossy()])?;
+            let live_mark = watermark(&tx, live)?;
+            for (raw, id) in &chunks {
+                // Adopt the committed live offset after rename, including on another or rebuilt DB.
+                if live_mark.as_ref().is_some_and(|m| same_inode(&m.0, id)) {
+                    tx.execute("UPDATE OR IGNORE files SET path=?1 WHERE path=?2",
+                        params![raw.to_string_lossy(), live.to_string_lossy()])?;
+                }
+                if raw.try_exists()? {
+                    index_raw(&tx, raw, &mut local_stats, max_line_bytes)?;
+                } else {
+                    index_compressed(&tx, raw, id, &mut local_stats, max_line_bytes)?;
+                }
             }
-            if raw.try_exists()? {
-                index_raw(&tx, raw, &mut stats, max_line_bytes)?;
-            } else {
-                index_compressed(&tx, raw, id, &mut stats, max_line_bytes)?;
-            }
-        }
-        let active = index_raw(&tx, live, &mut stats, max_line_bytes)?;
-        tx.commit()?;
+            let active = index_raw(&tx, live, &mut local_stats, max_line_bytes)?;
+            tx.commit()?;
+            Ok((active, local_stats))
+        })?;
+        stats.events += pass_stats.events;
+        stats.quota += pass_stats.quota;
+        stats.sessions += pass_stats.sessions;
+        stats.skipped += pass_stats.skipped;
 
         let Some(limit) = limit else { break };
         for raw in chunks.keys() {

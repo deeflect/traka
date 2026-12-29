@@ -14,7 +14,47 @@ use crate::db;
 
 #[cfg(target_os = "macos")]
 const UF_COMPRESSED: u32 = 0x20;
-const MIN_BYTES: u64 = 4096;
+// macOS `ditto --hfsCompression` never compresses files smaller than 16 KB (leaves flags=0, blocks unchanged).
+const MIN_BYTES: u64 = 16_384;
+
+fn is_already_compressed_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "gz" | "zst"
+            | "bz2"
+            | "xz"
+            | "lz4"
+            | "br"
+            | "zip"
+            | "tgz"
+            | "7z"
+            | "rar"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "mkv"
+            | "mp3"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "pdf"
+            | "woff"
+            | "woff2"
+    )
+}
 
 #[cfg(target_os = "macos")]
 fn is_apfs_compressed(meta: &fs::Metadata) -> bool {
@@ -75,7 +115,7 @@ pub fn run(
 
     if !apply {
         println!(
-            "Dry-run APFS compression (`--days {days}`{}): {} eligible uncompressed files (>= 4 KB, non-WAL-DB)",
+            "Dry-run APFS compression (`--days {days}`{}): {} eligible uncompressed files (>= 16 KB, non-WAL-DB, uncompressed formats)",
             if include_brain { ", --include-brain" } else { "" },
             candidates.len()
         );
@@ -186,19 +226,22 @@ fn collect_candidates(home: &Path, cutoff_ms: i64, include_brain: bool) -> Vec<C
 fn walk_candidates(harness: &'static str, dir: &Path, cutoff_ms: i64, out: &mut Vec<Candidate>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
-        let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
-        if meta.file_type().is_symlink() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
             continue;
         }
-        if meta.is_dir() {
+        let p = entry.path();
+        if ft.is_dir() {
             if harness != "t3-provider" { walk_candidates(harness, &p, cutoff_ms, out); }
             continue;
         }
-        if harness == "t3-provider" && (p.extension().is_none_or(|e| e != "log") || meta.nlink() != 1) {
+        if !ft.is_file() {
             continue;
         }
-        if !meta.is_file() || meta.len() < MIN_BYTES {
+        if is_already_compressed_ext(&p) {
+            continue;
+        }
+        if harness == "t3-provider" && p.extension().is_none_or(|e| e != "log") {
             continue;
         }
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
@@ -210,15 +253,19 @@ fn walk_candidates(harness: &'static str, dir: &Path, cutoff_ms: i64, out: &mut 
         {
             continue;
         }
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if harness == "t3-provider" && meta.nlink() != 1 {
+            continue;
+        }
+        if meta.len() < MIN_BYTES || is_apfs_compressed(&meta) {
+            continue;
+        }
         if p.extension().is_some_and(|e| e == "db") {
             let wal = PathBuf::from(format!("{}-wal", p.display()));
             let shm = PathBuf::from(format!("{}-shm", p.display()));
             if wal.exists() || shm.exists() {
                 continue;
             }
-        }
-        if is_apfs_compressed(&meta) {
-            continue;
         }
         let Ok(modified) = meta.modified() else { continue };
         let Some(mtime_ms) = modified.duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_millis()).ok()) else {
@@ -622,5 +669,39 @@ mod tests {
         assert_eq!(archives.len(), 1);
         assert!(Command::new(&real_zstd).arg("-t").arg(&archives[0]).status().unwrap().success());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn skips_already_compressed_extensions_and_sub_16kb_files() {
+        let home = std::env::temp_dir().join(format!("traka-comp-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let dir = home.join(".claude/projects/p1");
+        fs::create_dir_all(&dir).unwrap();
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let big = vec![b'a'; 24 * 1024];
+        let small = vec![b'a'; 8 * 1024];
+
+        for (name, bytes) in [
+            ("keep.jsonl", big.as_slice()),
+            ("too-small.jsonl", small.as_slice()),
+            ("already.jsonl.gz", big.as_slice()),
+            ("already.jsonl.zst", big.as_slice()),
+            ("photo.jpg", big.as_slice()),
+            ("shot.png", big.as_slice()),
+            ("img.webp", big.as_slice()),
+            ("clip.mp4", big.as_slice()),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(old).unwrap();
+        }
+
+        let candidates = collect_candidates(&home, 1_700_000_010_000, false);
+        let names: Vec<_> = candidates
+            .iter()
+            .filter_map(|c| c.path.file_name()?.to_str())
+            .collect();
+        assert_eq!(names, vec!["keep.jsonl"]);
+        fs::remove_dir_all(&home).unwrap();
     }
 }

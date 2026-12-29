@@ -14,6 +14,7 @@ mod stats;
 mod otel;
 mod prompts;
 mod proxy;
+mod prune;
 mod quality;
 mod report;
 mod t3;
@@ -27,8 +28,9 @@ use clap::{Parser, Subcommand};
 use jiff::Timestamp;
 
 use db::{
-    file_stamp, finalize_session, home_dir, ingest_quota_cache, load_file_watermarks, lock_db,
-    open_db, publish_context, upsert_session, FileMeta, SessionData,
+    file_stamp, file_stamp_no_wal, finalize_session, home_dir, ingest_quota_cache,
+    load_file_watermarks, lock_db, open_db, publish_context, retry_sqlite_busy, upsert_session,
+    FileMeta, SessionData,
 };
 
 #[derive(Parser)]
@@ -52,6 +54,27 @@ enum Cmd {
         /// Skip Keychain prompt text encryption (for headless/Linux environments)
         #[arg(long)]
         no_prompts: bool,
+        /// Optional retention window in days for bounded pruning during sync (default: 21d for live/otel/tool-trace)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        prune_days: Option<u32>,
+    },
+    /// Prune old high-volume telemetry rows, strip old tool payloads, and reclaim SQLite space (dry-run unless --apply)
+    Prune {
+        /// Retention window in days for t3_events, live_events, and otel_events
+        #[arg(long, default_value_t = 21, value_parser = clap::value_parser!(u32).range(1..))]
+        days: u32,
+        /// Keep full payload_json on provider.tool.trace rows for N days before stripping (summary columns kept)
+        #[arg(long, default_value_t = 3)]
+        strip_tool_payload_days: u32,
+        /// Preview what would be pruned without modifying trace.db (default unless --apply is set)
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Execute deletions/updates (dry-run by default)
+        #[arg(long)]
+        apply: bool,
+        /// Run full VACUUM (also switches auto_vacuum to INCREMENTAL if currently NONE)
+        #[arg(long)]
+        vacuum: bool,
     },
     /// Compare telemetry with the preceding window of equal length
     Stats {
@@ -204,7 +227,10 @@ fn main() {
     let db_path = cli.db.unwrap_or_else(|| db::default_db_path(&home));
 
     let res = match cli.cmd {
-        Cmd::Sync { full, no_prompts } => cmd_sync(&home, &db_path, full, no_prompts),
+        Cmd::Sync { full, no_prompts, prune_days } => cmd_sync(&home, &db_path, full, no_prompts, prune_days),
+        Cmd::Prune { days, strip_tool_payload_days, dry_run: _, apply, vacuum } => {
+            prune::run(&db_path, &prune::PruneOpts { days, strip_tool_payload_days, apply, vacuum }).map(|_| ())
+        }
         Cmd::Quality(opts) => quality::run(&home, &db_path, opts).map_err(|e|e.to_string()),
         Cmd::Stats { window } => stats::run(&db_path, &window, None),
         Cmd::Friction { window, limit } => stats::run(&db_path, &window, Some(limit)),
@@ -243,7 +269,7 @@ fn main() {
     }
 }
 
-fn cmd_sync(home: &Path, db_path: &Path, full: bool, no_prompts: bool) -> Result<(), String> {
+fn cmd_sync(home: &Path, db_path: &Path, full: bool, no_prompts: bool, prune_days: Option<u32>) -> Result<(), String> {
     let started = Instant::now();
     let mut conn = open_db(db_path)?;
     let watermarks = if full { Default::default() } else { load_file_watermarks(&conn)? };
@@ -253,10 +279,9 @@ fn cmd_sync(home: &Path, db_path: &Path, full: bool, no_prompts: bool) -> Result
     for (harness, paths) in [
         ("claude", claude::discover(home)),
         ("codex", codex::discover(home)),
-        ("agy", agy::discover(home)),
     ] {
         for p in paths {
-            let Some((mtime_ms, size_bytes)) = file_stamp(&p) else { continue };
+            let Some((mtime_ms, size_bytes)) = file_stamp_no_wal(&p) else { continue };
             let key = p.to_string_lossy();
             if !full && watermarks.get(key.as_ref()).is_some_and(|&(m, s)| m == mtime_ms && s == size_bytes) {
                 skipped += 1;
@@ -264,6 +289,17 @@ fn cmd_sync(home: &Path, db_path: &Path, full: bool, no_prompts: bool) -> Result
             }
             targets.push((harness, p, mtime_ms, size_bytes));
         }
+    }
+    for (p, has_wal) in agy::discover_with_wal_hint(home) {
+        let Some((mtime_ms, size_bytes)) = (if has_wal { file_stamp(&p) } else { file_stamp_no_wal(&p) }) else {
+            continue;
+        };
+        let key = p.to_string_lossy();
+        if !full && watermarks.get(key.as_ref()).is_some_and(|&(m, s)| m == mtime_ms && s == size_bytes) {
+            skipped += 1;
+            continue;
+        }
+        targets.push(("agy", p, mtime_ms, size_bytes));
     }
 
     let next_idx = AtomicUsize::new(0);
@@ -316,18 +352,24 @@ fn cmd_sync(home: &Path, db_path: &Path, full: bool, no_prompts: bool) -> Result
     };
 
     let _db_guard = lock_db(db_path)?;
-    let hooks_drained = live::drain_hook_queue(&conn, home)?;
+    let hooks_drained = retry_sqlite_busy(|| live::drain_hook_queue(&conn, home))?;
 
     let mut prompt_count = 0usize;
     if !items.is_empty() {
         let indexed_at = Timestamp::now().as_millisecond();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        for (meta, session) in &items {
-            prompt_count += session.prompt_rows.len();
-            upsert_session(&tx, meta, session, indexed_at, prompt_key.as_ref())
-                .map_err(|e| format!("upsert {}: {e}", session.id))?;
-        }
-        tx.commit().map_err(|e| e.to_string())?;
+        prompt_count = retry_sqlite_busy(|| -> Result<usize, String> {
+            let mut n = 0usize;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            for (meta, session) in &items {
+                n += session.prompt_rows.len();
+                upsert_session(&tx, meta, session, indexed_at, prompt_key.as_ref())
+                    .map_err(|e| format!("upsert {}: {e}", session.id))?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(n)
+        })?;
         db::tighten_db_perms(db_path);
     }
 
@@ -336,12 +378,16 @@ fn cmd_sync(home: &Path, db_path: &Path, full: bool, no_prompts: bool) -> Result
         (0, t3::T3IngestStats::default())
     } else {
         let q = ingest_quota_cache(&conn, home);
-        let t = t3::ingest(&mut conn, home, full)?;
+        let t = retry_sqlite_busy(|| t3::ingest(&mut conn, home, full))?;
         (q, t)
     };
-    // One bounded delete per 15-minute sync keeps the write lock short; a backlog drains over a few runs.
-    if let Err(e) = t3::prune(&conn, Timestamp::now().as_millisecond(), 5_000) {
+    let now_ms = Timestamp::now().as_millisecond();
+    // One bounded delete/strip step per sync keeps the write lock short; a backlog drains over a few runs.
+    if let Err(e) = retry_sqlite_busy(|| t3::prune(&conn, now_ms, 5_000)) {
         eprintln!("T3 prune: {e}");
+    }
+    if let Err(e) = retry_sqlite_busy(|| prune::auto_prune_step(&conn, now_ms, prune_days, 3, 5_000)) {
+        eprintln!("auto prune: {e}");
     }
     let (guards, compacts) = nope::ingest(&mut conn, home, full)?;
     let log_errs = codex::ingest_codex_logs(&conn, home);
@@ -384,7 +430,7 @@ mod tests {
         conn.execute("INSERT INTO turns (session_id, seq, harness, ts_ms, input_tok, cache_read_tok, cache_write_5m_tok,
             cache_write_1h_tok, output_tok, thinking_tok, prompt_tok_est) VALUES ('codex:rollout-bad', 0, 'codex', 1, 0, 0, 0, 0, 0, 0, 0)", []).unwrap();
         drop(conn);
-        cmd_sync(&home, &db_path, false, true).unwrap();
+        cmd_sync(&home, &db_path, false, true, None).unwrap();
         let conn = open_db(&db_path).unwrap();
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(count("SELECT COUNT(*) FROM sessions WHERE id='' OR id LIKE 'agy:%'"), 0);
@@ -408,7 +454,7 @@ mod tests {
 
         let db_path = home.join("trace.db");
         // First sync with --no-prompts indexes without Keychain and stores text_enc = NULL
-        cmd_sync(&home, &db_path, false, true).unwrap();
+        cmd_sync(&home, &db_path, false, true, None).unwrap();
         let conn = open_db(&db_path).unwrap();
         let enc_count: i64 = conn
             .query_row("SELECT COUNT(text_enc) FROM prompts", [], |r| r.get(0))
@@ -422,7 +468,7 @@ mod tests {
         assert_eq!(wal_before, 0);
 
         // No-op sync must perform zero SQLite writes (WAL stays 0 bytes!)
-        cmd_sync(&home, &db_path, false, true).unwrap();
+        cmd_sync(&home, &db_path, false, true, None).unwrap();
         let wal_after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
         assert_eq!(wal_after, 0, "no-op sync dirtied WAL ({wal_after} bytes)");
 
@@ -431,17 +477,92 @@ mod tests {
         std::fs::create_dir_all(t3_log.parent().unwrap()).unwrap();
         std::fs::write(&t3_log, "{\"event\":\"sample\",\"ts\":\"2026-12-11T00:00:00Z\"}\n").unwrap();
         let listener_guard = otel::acquire_listener_lock(&db_path).unwrap();
-        cmd_sync(&home, &db_path, false, true).unwrap();
+        cmd_sync(&home, &db_path, false, true, None).unwrap();
         let conn = open_db(&db_path).unwrap();
         let t3_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM t3_events", [], |r| r.get(0)).unwrap();
         assert_eq!(t3_cnt, 0, "sync should skip t3::ingest while otel-listen is active");
         drop(listener_guard);
         drop(conn);
 
-        cmd_sync(&home, &db_path, false, true).unwrap();
+        cmd_sync(&home, &db_path, false, true, None).unwrap();
         let conn = open_db(&db_path).unwrap();
         let t3_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM t3_events", [], |r| r.get(0)).unwrap();
         assert_eq!(t3_cnt, 1);
+        drop(conn);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn sqlite_pragmas_applied_on_write_and_ro_connections() {
+        let dir = std::env::temp_dir().join(format!("traka-pragmas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("trace.db");
+
+        // Open twice to test both slow-path (creation) and fast-path (existing schema).
+        for _ in 0..2 {
+            let conn = open_db(&db_path).unwrap();
+            let timeout: i64 = conn.pragma_query_value(None, "busy_timeout", |r| r.get(0)).unwrap();
+            let cache: i64 = conn.pragma_query_value(None, "cache_size", |r| r.get(0)).unwrap();
+            let journal: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+            let sync_mode: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0)).unwrap();
+            let temp: i64 = conn.pragma_query_value(None, "temp_store", |r| r.get(0)).unwrap();
+            assert!(timeout >= 10_000, "busy_timeout={timeout}");
+            assert_eq!(cache, -65_536);
+            assert!(journal.eq_ignore_ascii_case("wal"), "journal_mode={journal}");
+            assert_eq!(sync_mode, 1, "expected synchronous=NORMAL (1)");
+            assert_eq!(temp, 2, "expected temp_store=MEMORY (2)");
+        }
+
+        let ro = report::open_ro(&db_path).unwrap();
+        let ro_timeout: i64 = ro.pragma_query_value(None, "busy_timeout", |r| r.get(0)).unwrap();
+        let ro_cache: i64 = ro.pragma_query_value(None, "cache_size", |r| r.get(0)).unwrap();
+        let ro_temp: i64 = ro.pragma_query_value(None, "temp_store", |r| r.get(0)).unwrap();
+        assert_eq!(ro_timeout, 10_000);
+        assert_eq!(ro_cache, -65_536);
+        assert_eq!(ro_temp, 2);
+        drop(ro);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_fast_path_skips_non_transcript_dirs_and_unchanged_files() {
+        let home = std::env::temp_dir().join(format!("traka-sync-fastpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let proj = home.join(".claude/projects/p1");
+        let tool_res = proj.join("s1/tool-results");
+        let memory = proj.join("memory");
+        let subagents = proj.join("s1/subagents");
+        std::fs::create_dir_all(&tool_res).unwrap();
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::create_dir_all(&subagents).unwrap();
+
+        let valid_jsonl = concat!(
+            r#"{"type":"user","timestamp":"2026-12-20T10:00:00Z","message":{"role":"user","content":"hi"}}"#, "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-20T10:00:01Z","requestId":"r1","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":20}}}"#, "\n"
+        );
+        std::fs::write(proj.join("s1.jsonl"), valid_jsonl).unwrap();
+        std::fs::write(subagents.join("agent-1.jsonl"), valid_jsonl).unwrap();
+        // Junk .jsonl inside skipped subdirs must NOT be discovered or indexed.
+        std::fs::write(tool_res.join("ignored.jsonl"), valid_jsonl).unwrap();
+        std::fs::write(memory.join("ignored.jsonl"), valid_jsonl).unwrap();
+
+        let discovered = claude::discover(&home);
+        assert_eq!(discovered.len(), 2, "expected only s1.jsonl and subagents/agent-1.jsonl: {discovered:?}");
+
+        let db_path = home.join("trace.db");
+        cmd_sync(&home, &db_path, false, true, None).unwrap();
+        let conn = open_db(&db_path).unwrap();
+        let indexed_at_1: i64 = conn.query_row("SELECT MAX(indexed_at) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM files WHERE harness='claude'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        drop(conn);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Second sync skips both unchanged files without touching indexed_at.
+        cmd_sync(&home, &db_path, false, true, None).unwrap();
+        let conn = open_db(&db_path).unwrap();
+        let indexed_at_2: i64 = conn.query_row("SELECT MAX(indexed_at) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(indexed_at_1, indexed_at_2, "unchanged files should be skipped via mtime/size watermark");
         drop(conn);
         std::fs::remove_dir_all(&home).unwrap();
     }
